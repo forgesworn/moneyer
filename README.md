@@ -3,6 +3,8 @@
 > An LNURLcash (LUD-25) mint. A moneyer was the mediaeval craftsman licensed
 > to strike coins; this one strikes Lightning bearer notes.
 
+**Needs:** Node.js 24+, self-hosted with SQLite and a Core Lightning or LND node reachable over REST. Needs Lightning. Nostr only for the optional zap-to-note feature.
+
 moneyer is an independent implementation of the LUD-25 draft: paying an
 invoice it issues mints a bearer note, and a note's holder can rotate,
 split, merge and melt it against the withdraw callback. When a wallet buys a

@@ -7,6 +7,8 @@
 > rotates the note). moneyer is an independent LNURLcash (LUD-25) mint for
 > Node 24+.
 
+Needs: Node.js 24+, self-hosted with SQLite and a Core Lightning or LND node reachable over REST. Needs Lightning. Nostr only for the optional zap-to-note feature.
+
 LNURLcash (LUD-25) mint for Node 24+. Strikes Lightning bearer notes.
 Paying a mint quote's invoice credits a note keyed by the buyer's mandatory
 LUD-12 comment, hex(sha256(secret)) or a `cp1` key; the payment preimage is
