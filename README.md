@@ -135,18 +135,19 @@ const quote = await get(`${pay.callback}?${new URLSearchParams({amount: '21000',
 // any Lightning wallet; on --dev nothing can pay it and it settles itself.
 // quote.verify is the LUD-21 URL to poll for settlement.
 
-// 4. Claim. Once the invoice has settled, GET /w?k1=<secret> brings the note
-//    into existence. Before that it answers 'Unknown note.'
+// 4. Claim. Until the invoice settles, the committed note reports zero.
 while (!(await get(quote.verify)).settled) await new Promise(resolve => setTimeout(resolve, 500))
-const note = await get(`${mint}/w?k1=${secret}`)
-// note.maxWithdrawable is the note's value in msat, note.c its cs1
-// certificate, note.callback the /w/cb URL used below.
+const note = await get(`${mint}/w?p=${h}`)
+// note.maxWithdrawable is the note's value in msat, note.lnurlcash.c its
+// certificate, and note.callback the /w/cb URL used below.
 
-// 5. Rotate on receipt: spend the old secret, name a fresh secret's hash as p1.
-//    Persist the new secret first, again.
+// 5. Rotate on receipt. Persist the new secret before sending the swap.
 const next = randomBytes(32).toString('hex')
-await get(`${note.callback}?${new URLSearchParams({k1: secret, p1: sha256(next)})}`)
-// {status: 'OK', c: '<cs1>'}
+await fetch(note.callback, {
+  method: 'POST',
+  body: new URLSearchParams({k1: secret, p: sha256(next)})
+}).then(res => res.json())
+// {status: 'OK', c: ['<cs1>']}
 
 // 6. Melt: pay the note out to a BOLT-11 invoice with k1 and pr.
 // The invoice is for the note's value (21000 msat) or states no amount. On a
@@ -165,19 +166,16 @@ const melt = await get(`${note.callback}?${new URLSearchParams({k1: next, pr: in
 // (LUD-21) for {settled: true}.
 ```
 
-The `/w/cb` parameters, by operation:
-
-| operation | query | answer |
+| operation | method and parameters | answer |
 | --- | --- | --- |
-| melt | `k1=<spend>&pr=<bolt11>` | `{status, pr, verify}` (`pr` and `verify` only while `MONEYER_VERIFY` is on). `pr` must be for exactly the note's value, or state no amount (the mint then pays exactly that value); it cannot be combined with `amount` or several `k1`s |
-| rotate | `k1=<spend>&p1=<new note>` | `{status, c}` |
-| split | `k1=<spend>&amount=<msat>&p1=<note for amount>&p2=<note for the change>` | `{status, c, c2}`; the base fee, if any, comes out of the change |
-| merge | `k1=<spend>&k1=<spend>...&p1=<new note>` | `{status, c}` |
+| melt | GET `k1=<spend>&pr=<bolt11>` | `{status, pr, verify}`. A fixed invoice may ask for any positive amount between the whole-sat floor and the note's full value. An amountless invoice receives the full value. |
+| rotate | POST `k1=<spend>&p=<new note>` | `{status, c: [certificate]}` |
+| split | POST `k1=<spend>&p=<note for amount>&amount=<msat>&p=<change note>` | `{status, c: [certificate, changeCertificate]}` |
+| merge | POST `k1=<spend>&k1=<spend>...&p=<new note>` | `{status, c: [certificate]}` |
 
-`k1` is a spend: the 64-hex secret of a bearer note, a `ck1` or a `cw1`.
-`p1` and `p2` name outputs, as a bearer note's 64-hex hash or a `cp1`; the
-older `h` and `h2` still work. A taken output is refused with `already in
-use`, and every output comes back certified as a `cs1` over its Q.
+A `k1` is a bearer secret, `ck1` or `cw1`. Each form-encoded `p` names a
+wallet-generated output by bearer hash or `cp1`. The last output receives
+all remaining value and must receive at least 1000 msat. Swaps are free.
 
 ## Configuration
 
@@ -202,12 +200,11 @@ default, and a variable set to an empty string counts as unset.
 | `MONEYER_PREVIOUS_SIGNING_PUBKEYS` | | compressed pubkeys this mint signed under before, comma separated (see below) |
 | `MONEYER_BASE_FEE_MSAT` | `0` | flat mint fee |
 | `MONEYER_FEE_PPM` | `0` | proportional mint fee, parts per million |
-| `MONEYER_ROUND_FEE_TO_SAT` | `true` | ceiling the mint fee to a whole sat (see below) |
 | `MONEYER_MIN_SENDABLE_MSAT` | `1000` | smallest payment the mint advertises |
 | `MONEYER_MAX_SENDABLE_MSAT` | `100000000` | largest payment the mint advertises |
 | `MONEYER_MIN_MINT_MSAT` | `1000` | dust floor: the smallest note the mint will strike |
 | `MONEYER_MAX_K1S` | `21` | most notes one callback may name |
-| `MONEYER_VERIFY` | `true` | the LUD-21 `verify` endpoint. Off means 404 |
+| `MONEYER_VERIFY` | `true` | issue LUD-21 verification URLs for mint and zap quotes. Melt verification is always available. |
 | `MONEYER_WALLET_URL` | | a companion web wallet the mint's site links notes into |
 | `MONEYER_SUNSET` | `false` | wind down: refuse anything that grows liabilities, keep every way out open |
 | `MONEYER_SUNSET_DATE` | | the day this mint plans to close, ISO-8601 (`2026-12-31`). Published so a wallet can warn its holder while spending is still possible |
@@ -347,7 +344,7 @@ Everything exported from `src/index.ts`. Amounts are millisatoshis, and a
 | `scriptPathSighash(outputKey: Uint8Array, domain: string, leafScript: Uint8Array, locktime: number, sequence: number): Uint8Array` | what a signature inside a `cw1` leaf signs |
 | `spendDomainOf(origin: string): string` | the bare lower-case hostname a spend is bound to |
 | `decodeShare(cx1: unknown): Share \| null`, `shareOnFile(cx1: string \| null): Share \| null` | a LUD-26 share, or (on file only) a whole branch from before it; `Share` has `cx1`, `legacy`, `xOnly`, `noteAt(index): string \| null` and `proofKeys()` |
-| `registrationMessage(action, domain, username, cx1?): string`, `proofVerifies({action, domains, username, cx1?, keys, sig}): boolean` | LUD-26's registration message and its BIP-340 proof |
+| `registrationMessage(action, domain, username, cx1?): string`, `proofVerifies({action, domains, username, cx1?, keys, sig, legacy?}): boolean` | Original NIP-98 address proof message and BIP-340 verification for LUD-26 or legacy proofs |
 | `deriveNotePubkey(branchPubkeyXOnly: Uint8Array, chainCode: Uint8Array, purpose: number, index: number): Uint8Array` | a pre-LUD-26 whole branch's note key, for names registered before it |
 | `NOTE_PURPOSE_WALLET` (0), `NOTE_PURPOSE_CHANGE` (1), `NOTE_PURPOSE_LIGHTNING_ADDRESS` (2) | that branch's purposes |
 | `Spend`, `ScriptSpend`, `SpendVerdict`, `ScriptVerifier` | `SpendVerdict` is `{ok: true} \| {ok: false, reason, specific}`; `ScriptVerifier` is `({outputKey, domain, spend, now, lockedAt}) => Promise<string \| null>`, resolving to the refusal reason or `null` |
@@ -495,31 +492,15 @@ There is no recommendation or review here, and no new event kind. Both are
 protocol decisions that belong with the LNURLcash NIPs rather than with a
 single mint's implementation.
 
-## The mint fee, and the rounding question
+## The mint fee
 
-LUD-25 gives the fee as a flat `base_fee_msat` plus a ppm cut and says
-nothing about rounding. dni's lnurl-mint, the reference, ceilings it to a
-whole sat on purpose so the mint is never short a sat; moneyer withholds
-the msat-exact amount. Neither is out of spec - `@lnurlcash/kit`'s
-`mintFeeBand` treats anything between the two as the mint keeping its
-word, and the conformance grader accepts both.
+The mint publishes `lnurlcash.fees` on pay and withdraw responses. The
+fee is `base_msat + floor(gross_msat * ppm / 1_000_000)`. The invoice reply
+quotes the exact value minted in `lnurlcash.credit`. `MONEYER_ROUND_FEE_TO_SAT`
+is a deprecated configuration option. All new quotes use millisatoshi-exact fees.
 
-**moneyer rounds, by default.** A mint that deals in fractions of a sat
-issues notes nothing downstream can spend: msat-exact fees make notes like
-94.9 sat, and most Lightning wallets can only invoice whole sats, so such
-a note cannot be withdrawn by them at all. Rounding at mint time means it
-never comes up, and every note this mint issues for a whole-sat payment is
-worth a whole number of sats. A note that is not a whole sat (a wallet's
-split change, or one minted before rounding) is melted only for its exact
-value, as LUD-25 requires: `minWithdrawable` and `maxWithdrawable` are both
-the note's value. A wallet that can only invoice whole sats melts it after
-splitting it to a whole sat in a LNURLcash wallet, or to an amountless
-invoice.
-
-`MONEYER_ROUND_FEE_TO_SAT=false` restores the msat-exact fee. An operator
-upgrading into this default withholds slightly more per mint than before,
-which is why the changelog says so plainly rather than letting a redeploy
-change it quietly.
+A fixed-value melt may pay the whole-sat floor through the full note value.
+The mint keeps any remainder, and an amountless invoice receives the full value.
 
 ## Melting to an invoice with no amount
 
@@ -590,16 +571,12 @@ mint (or pass a `scriptVerifier` to `createMoneyer`). Without one such a
 spend is refused with a reason and the note stays outstanding; a verifier
 that crashes, errors or stalls refuses too, and never accepts.
 
-Every note gets a certificate, a `cs1` over
-`LNURLcash:<domain>:<amount_msat>:<hex(Q)>`, `<domain>` being the hostname
-the note's URL names (luds 92abbb3), so a certificate never vouches for a
-note at another mint: `c` on the informational GET, `c`/`c2` on every
-rotate, split and merge, and under no other name. A mint on two hosts
-(clearnet and onion) certifies for the host it was asked on. A burned note
-is answered `already in use`, at the informational GET, a lookup by `p` and
-the callback alike, which a LUD-26 recovery scan counts as a used index. The
-informational GET verifies a `k1` in full before answering, so a wallet
-checking a note it was handed learns whether its spend really opens it.
+Every outstanding note carries a `cs1` certificate over
+`LNURLcash:<domain>:<amount_msat>:<hex(Q)>:<unix_time>`. Lookups return it in
+`lnurlcash.c`. Swaps return an array of certificates in output order. A
+pending or burned note reports zero and carries no certificate. A verified
+spend of a pending note returns `pending`, and a burned spend returns
+`already in use`.
 
 Moneyer's earlier `mintToHash` extension remains additive. A compatible
 wallet repeats the same commitment as `h`; it does not replace `comment`:
@@ -659,40 +636,18 @@ The proposed normative wire text, invalid cases and compatibility matrix are
 kept executable in
 [`lnurlcash-conformance`](https://github.com/lnurlcash/lnurlcash-conformance/blob/main/docs/BOUND-MINT-RECEIPTS.md).
 
-## A retried mutation is answered, not refused
+## Retrying a request
 
-Rotate, split and merge are GETs, and transports retry GETs. Go's
-`net/http` retries one that failed on a reused idle connection; the JDK's
-`HttpClient` retries idempotent methods with no switch to stop it. The
-retry is byte-identical, and it arrives after the mint has already burned
-the inputs.
+Persist a swap's output secrets before submitting it. If the response is
+lost, send the same swap again. Moneyer records the sorted set of input keys
+and ordered output keys and amounts, so a retry returns the original
+certificates without moving value again. Output and input equality is based
+on the decoded taproot output key.
 
-Answering it "already spent" is what destroys money. A wallet that
-believes the refusal - which is exactly what the error taxonomy tells it
-to do - deletes the staged secret, and the mint keeps a note nobody can
-ever spend.
-
-So moneyer records which request minted which outputs, and a request that
-has already minted its outputs gets the same reply again: same `OK`, same
-signatures, nothing burned, nothing minted, no balance moved. A retry is
-a read.
-
-A request is the same request when it names the same input notes and asks
-for the same outputs: the same `p1`, the same `p2`, the same `amount`.
-Input order does not matter, because a reordered retry is the same
-operation, and nor does spelling: `h`/`h2`, the older names for
-`p1`/`p2`, name the same outputs. Anything else naming a burned note is a double-spend attempt
-and still gets `Invalid or already spent k1.`, unchanged. Provenance is
-recorded rather than inferred for that reason: matching on "a note exists
-at `h`" alone would let anyone holding a burned `k1` and any outstanding
-note id draw a success out of the mint.
-
-The melt path is untouched: melts are deduplicated by payment hash, which
-is a different question with a different answer (a restored melt's
-invoice excepted - see the melt discipline above).
-
-This is moneyer's own behaviour. The LUD-25 draft says nothing about
-retries yet; the suggested wording is on lnurl/luds#301 as a SHOULD.
+A melt replay with the same note and invoice returns the original opaque
+verification URL while pending or settled. When verification reports a
+failure, look the note up to confirm its value is available again. An open
+mint quote can be retrieved by asking for the same amount and output key.
 
 ## What the mint knows
 
@@ -812,11 +767,11 @@ DELETE /.well-known/lnurlp/<name>   sig=<hex>                            unregis
 ```
 
 `sig` is a BIP-340 signature by the share's own key `p` over
-`sha256("LNURLcash:register:<domain>:<name>:<cx1>")`, `<domain>` being this
+`tagged_hash("LNURLcash/register", "<domain>:<name>:<cx1>")`, `<domain>` being this
 mint's hostname; a PUT's `sig` is by the key on file over
-`LNURLcash:update:<domain>:<name>:<new cx1>` and its `newsig` by the new
+`tagged_hash("LNURLcash/update", "<domain>:<name>:<new cx1>")` and its `newsig` by the new
 share over the register message; DELETE signs
-`LNURLcash:unregister:<domain>:<name>`. A name registered this way is owned
+`tagged_hash("LNURLcash/unregister", "<domain>:<name>")`. A name registered this way is owned
 by its share and by no Nostr key, so it has no NIP-05 entry and takes no
 zaps, though any wallet can pay it. An unsigned `npub` is refused, not
 bound: it would let anyone tie a name here to somebody else's Nostr
@@ -828,13 +783,13 @@ a valid registration is answered `{"status": "OK", "pr": "<invoice>"}` and
 the name is held for that registration only while the hour-long invoice can
 still be paid, and ten minutes beyond, so a payment in its last seconds is
 seen before anyone else can take the name; it is published once the invoice
-settles and freed if it expires. The fee may be paid from any wallet, or by
-melting a note of this mint worth exactly the fee into it (`/w/cb?k1=&pr=`),
-which the mint settles itself rather than routing. `mint@` advertises it as the third value of its fee token,
-`Mint fees: <base_fee_msat>,<fee_ppm>,<address_fee_msat>`. A PUT is free.
+settles and freed if it expires. The invoice quotes the fee. Lightning
+wallets can pay any registration invoice. Moneyer can also settle it from
+one of its own notes when the funding source lets Moneyer choose the
+invoice preimage. A PUT is free.
 
-**`POST /names`**, NIP-98 as above, with `"cx1"` and `"sig"` (the same
-register proof) in the body: the Nostr key owns the name and the share
+**`POST /names`**, NIP-98 as above, with `"cx1"` and `"sig"` (the historical NIP-98
+registration digest) in the body: the Nostr key owns the name and the share
 decides where it pays. `"cx1": null` with an unregister proof by the share
 on file clears it, and the name pays out as a gift-wrapped note again. A cx1
 on file is never overwritten by either door's POST: a move is the PUT.
@@ -932,10 +887,10 @@ clearnet.
 | `POST`/`PUT`/`DELETE /.well-known/lnurlp/<name>` | LUD-26 registration, move and unregister, proven by the share's key; form-encoded, HTTP 200 with CORS |
 | `/.well-known/lnurlw/<user>` | LUD-25 mint address discovery (experimental) |
 | `/p/cb` | LUD-06 pay callback; issues the mint invoice for the note the `comment` names, a hash or a `cp1` key (`h` is an older spelling for a hash) |
-| `/z/cb/<name>` | the name's callback: an invoice (validating a kind 9734 when zapped), or with `k1` a LUD-26 internal transfer of a note of this mint |
-| `/verify/<hash>` | LUD-21 verify, for mint invoices and melt payments |
-| `/w` | LUD-03 informational GET; accepts `k1` (a preimage, `ck1` or `cw1`, verified in full) or the non-disclosing LUD-25 `p` check (a bearer note's h or any `cp1`; `h` is its older name, still accepted); a live note carries `payLink` and its `cs1` as `c` |
-| `/w/cb` | the mutating callback: melt, rotate, split, merge; inputs as preimages, `ck1`s or `cw1`s, outputs as `p1`/`p2` (a bearer note's h or a `cp1`), or their older names `h`/`h2` |
+| `/z/cb/<name>` | the name's callback: an invoice (validating a kind 9734 when zapped), or a form-encoded POST with `k1` for a LUD-26 internal transfer |
+| `/verify/<token>` | LUD-21 verify, for mint invoices and melt payments |
+| `/w` | LUD-03 informational GET; accepts `k1` (a preimage, `ck1` or `cw1`, verified in full) or the non-disclosing LUD-25 `p` check (a bearer note's h or any `cp1`; `h` is its older name, still accepted); a live note carries `payLink` and its certificate in `lnurlcash.c` |
+| `/w/cb` | GET melt using `k1` and `pr`. Form-encoded POST swap using repeated `k1`, `p` and `amount` fields. |
 | `POST /names` | claim a lightning address, authenticated by NIP-98 |
 | `/.well-known/nostr.json` | NIP-05 for the names this mint serves |
 | `/stats` | what the mint owes, what the node holds, and the coverage between them |

@@ -2,6 +2,7 @@ import {existsSync} from 'node:fs'
 import {bytesToHex, hexToBytes, randomBytes} from '@noble/hashes/utils.js'
 import {secp256k1} from '@noble/curves/secp256k1.js'
 import {decodeCs1WithAmount, encodeCs1WithAmount, hashK1, noteDeclaredAmount, noteK1, noteSignature, verifyNoteSignatureForKey} from '@lnurlcash/kit'
+import {decodeCs1WithAmount as decodeTimedCertificate, verifyNoteSignatureForKey as verifyTimedCertificate} from '@lnurlcash/kit-next'
 import {legacyNoteIdSignatureDigest, recoversToPubkey} from './signing.ts'
 import {decodeNote, decodeSpend} from './spend.ts'
 import {configFromEnv, pubkeyHex, type MoneyerConfig} from './config.ts'
@@ -414,7 +415,7 @@ export const runAdmin = async (argv: string[], deps: AdminDeps = {}): Promise<nu
           return 2
         }
         const id = bytesToHex(spend.outputKey)
-        const declared = noteDeclaredAmount(url)
+        const declared = noteDeclaredAmount(url) ?? decodeTimedCertificate(noteSignature(url) ?? '')?.amountMsat ?? null
         // `c` since the taproot unification; `sig` on a note URL from before.
         let signature = noteSignature(url)
         if (!signature) {
@@ -456,7 +457,8 @@ export const runAdmin = async (argv: string[], deps: AdminDeps = {}): Promise<nu
             recoversToPubkey(legacyNoteIdSignatureDigest(noteId, declared), bytesToHex(decoded.signature), pubkey)
           let undomained = false
           const signedBy = keys.find(pubkey => {
-            if (verifyNoteSignatureForKey(id, domain, declared, signature, pubkey)) return true
+            if (verifyTimedCertificate(id, domain, declared, signature, pubkey) !== null ||
+              verifyNoteSignatureForKey(id, domain, declared, signature, pubkey)) return true
             if (preDomain(id, pubkey) || (legacyId !== null && preDomain(legacyId, pubkey))) {
               undomained = true
               return true

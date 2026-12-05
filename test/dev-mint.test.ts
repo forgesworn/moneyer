@@ -1,5 +1,5 @@
 import {afterEach, describe, expect, it} from 'vitest'
-import {fetchPayRequest, hashK1, requestInvoice} from '@lnurlcash/kit'
+import {fetchPayRequest, hashK1, requestInvoice} from '@lnurlcash/kit-next'
 import {decodeBolt11} from 'farrier-kit/bolt11'
 import {createFakeBackend} from '../src/backends/fake.ts'
 import {createMoneyer, type Moneyer} from '../src/server.ts'
@@ -49,7 +49,7 @@ describe('a fake mint a wallet can use', () => {
     // The invoice exists and is perfectly well formed. Nothing will ever
     // pay it, so the wallet waits forever holding a secret worth nothing.
     expect(decodeBolt11(quote.pr).amountMsats).toBe(21_000n)
-    expect(claim.state).toBe('unminted')
+    expect(claim.state).toBe('pending')
   })
 
   it('mints on request with autoSettle, so the wallet has money to work with', async () => {
@@ -92,7 +92,7 @@ describe('a fake mint a wallet can use', () => {
     await requestInvoice(pay.callback, 21_000, hashK1(secret))
     // Nothing has paid, so naming an output buys nothing yet.
     const claim = await claimMintedNote(pay.withdrawLink!, secret)
-    expect(claim.state).toBe('unminted')
+    expect(claim.state).toBe('pending')
   })
 
   it('settles the invoice itself rather than pretending the note exists', async () => {

@@ -103,10 +103,7 @@ export type ZapBridgeDeps = {
   minSendableMsat: number
   maxSendableMsat: number
   minMintMsat: number
-  // `Mint fees: <base>,<ppm>`, without the address fee: a LUD-26 address
-  // carries mint@'s mint fees, and only mint@ advertises what registering
-  // costs.
-  mintFeeLine: string | null
+  mintFields: {mintPubkey: string; fees: {base_msat: number; ppm: number}}
   feeInWords: string | null
   // The mint's withdraw endpoint, `${origin}/w`: an address with a share
   // advertises it, as LUD-26 has, so a payer holding a note here knows it
@@ -126,7 +123,7 @@ export type ZapBridgeDeps = {
   now?: () => number
 }
 
-export type ZapCallbackResult = {pr: string; verify?: string} | {status: 'OK'} | {reason: string}
+export type ZapCallbackResult = {pr: string; lnurlcash?: {credit: number}; verify?: string} | {status: 'OK'} | {reason: string}
 
 export type ZapBridge = {
   // The mint's Nostr pubkey (hex): `nostrPubkey` in every zap payRequest.
@@ -153,12 +150,11 @@ export type ZapBridge = {
 // what the payer was shown (LUD-06). No key of the share is ever in it:
 // LUD-26 dropped `text/cpub`, since anyone who fetched it could watch the
 // share. A payer holding a note here transfers by the callback instead.
-const metadataFor = (name: string, host: string, mintFeeLine: string | null, feeInWords: string | null = null): string => {
+const metadataFor = (name: string, host: string, feeInWords: string | null = null): string => {
   const metadata: Array<[string, string]> = [
     ['text/plain', `Zap ${name}@${host}: arrives as a Lightning bearer note${feeInWords ? ` (${feeInWords})` : ''}`],
     ['text/identifier', `${name}@${host}`]
   ]
-  if (mintFeeLine) metadata.push(['text/plain', mintFeeLine])
   return JSON.stringify(metadata)
 }
 
@@ -196,7 +192,7 @@ export const createZapBridge = (deps: ZapBridgeDeps): ZapBridge => {
       callback: `${origin}/z/cb/${lowered}`,
       minSendable: deps.minSendableMsat,
       maxSendable: deps.maxSendableMsat,
-      metadata: metadataFor(lowered, host, deps.mintFeeLine, deps.feeInWords),
+      metadata: metadataFor(lowered, host, deps.feeInWords),
       // A Nostr key owns the name, so a zap to it can be receipted to that
       // key. A name owned by its share alone has no key to receipt to.
       ...(registered.pubkey ? {allowsNostr: true, nostrPubkey: pubkey} : {}),
@@ -206,7 +202,7 @@ export const createZapBridge = (deps: ZapBridgeDeps): ZapBridge => {
       // exactly that pair as "same mint, transfer internally". A name with
       // no share carries neither: its invoice's preimage is NOT a note, and
       // there is no share for an internal transfer to credit.
-      ...(share ? {withdrawLink: deps.withdrawLink} : {})
+      ...(share ? {lnurlcash: {...deps.mintFields, withdrawLink: deps.withdrawLink}} : {})
     }
   }
 
@@ -257,7 +253,7 @@ export const createZapBridge = (deps: ZapBridgeDeps): ZapBridge => {
     if (!Number.isSafeInteger(amountMsat) || amountMsat <= 0) return {reason: 'Invalid amount.'}
     if (amountMsat < deps.minSendableMsat || amountMsat > deps.maxSendableMsat) return {reason: 'Amount out of range.'}
     const net = deps.netAfterMintFee(amountMsat)
-    if (net < deps.minMintMsat) return {reason: 'Amount too small to mint a note.'}
+    if (net < deps.minMintMsat) return {reason: 'insufficient value'}
     const recipient = registered.pubkey
 
     let zapRequest: string | null = null
@@ -289,7 +285,7 @@ export const createZapBridge = (deps: ZapBridgeDeps): ZapBridge => {
           memo: `Zap ${lowered}@${host}`,
           // A zap commits to its zap request (NIP-57); any other payment to
           // the metadata the payer was shown (LUD-06).
-          descriptionForHash: zapRequest ?? metadataFor(lowered, host, deps.mintFeeLine, deps.feeInWords)
+          descriptionForHash: zapRequest ?? metadataFor(lowered, host, deps.feeInWords)
         })
       ).pr
     } catch (err) {
@@ -313,7 +309,11 @@ export const createZapBridge = (deps: ZapBridgeDeps): ZapBridge => {
       zapRequest,
       cx1: shareOnFile(registered.cx1)?.cx1 ?? null
     })
-    return {pr, ...(deps.verify ? {verify: `${origin}/verify/${paymentHash}`} : {})}
+    return {
+      pr,
+      ...(registered.cx1 ? {lnurlcash: {credit: net}} : {}),
+      ...(deps.verify ? {verify: `${origin}/verify/${store.verificationToken(paymentHash)}`} : {})
+    }
   }
 
   const wrapTags = (row: ZapInvoiceRow): string[][] => {

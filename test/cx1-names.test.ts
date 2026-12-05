@@ -1,3 +1,4 @@
+import {addressProofDigest} from '@lnurlcash/kit-next'
 import {afterEach, describe, expect, it} from 'vitest'
 import {mkdtempSync, rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -8,7 +9,7 @@ import {unwrapEvent} from 'nostr-tools/nip59'
 import {matchFilter, type Filter} from 'nostr-tools/filter'
 import {sha256, sha512} from '@noble/hashes/sha2.js'
 import {hmac} from '@noble/hashes/hmac.js'
-import {bytesToHex, randomBytes, utf8ToBytes} from '@noble/hashes/utils.js'
+import {bytesToHex, hexToBytes, randomBytes, utf8ToBytes} from '@noble/hashes/utils.js'
 import {schnorr, secp256k1} from '@noble/curves/secp256k1.js'
 import {decodeBolt11} from 'farrier-kit/bolt11'
 import {encodeCk1, encodeCp1, encodeCx1, encodeLegacyCx1, signNoteOwnership} from '@lnurlcash/kit'
@@ -138,14 +139,17 @@ const ck1At = (who: Holder, index: number): string => {
 // LUD-26's proofs, by the share's own key, bound to this mint.
 const message = (action: 'register' | 'update' | 'unregister', name: string, cx1?: string, domain = HOST): string =>
   `LNURLcash:${action}:${domain}:${name}${action === 'unregister' ? '' : `:${cx1}`}`
-const proof = (who: Holder, action: 'register' | 'update' | 'unregister', name: string, cx1 = who.cx1, domain = HOST): string =>
+const legacyProof = (who: Holder, action: 'register' | 'update' | 'unregister', name: string, cx1 = who.cx1, domain = HOST): string =>
   bytesToHex(schnorr.sign(sha256(utf8ToBytes(message(action, name, cx1, domain))), who.shareKey, new Uint8Array(32)))
+
+const proof = (who: Holder, action: 'register' | 'update' | 'unregister', name: string, cx1 = who.cx1, domain = HOST): string =>
+  bytesToHex(schnorr.sign(addressProofDigest(action, domain, name, cx1), who.shareKey, new Uint8Array(32)))
 
 // `prover`, when given, signs the proof a cx1 change needs: register by the
 // new share, or unregister by the one on file.
 const claim = async (mint: TestMint, secret: Uint8Array, body: Record<string, unknown>, prover?: Holder) => {
   if (prover && body.cx1 !== undefined && typeof body.name === 'string') {
-    body = {...body, sig: body.cx1 === null ? proof(prover, 'unregister', body.name) : proof(prover, 'register', body.name, body.cx1 as string)}
+    body = {...body, sig: body.cx1 === null ? legacyProof(prover, 'unregister', body.name) : legacyProof(prover, 'register', body.name, body.cx1 as string)}
   }
   const payload = JSON.stringify(body)
   const res = await fetch(`${mint.moneyer.url}/names`, {
@@ -220,10 +224,10 @@ describe('a name with a share', () => {
     const alice = holder()
     const stranger = holder()
     expect((await claim(mint, alice.sk, {name: 'alice', cx1: alice.cx1})).status).toBe(403)
-    expect((await claim(mint, alice.sk, {name: 'alice', cx1: alice.cx1, sig: proof(stranger, 'register', 'alice', alice.cx1)})).status).toBe(403)
+    expect((await claim(mint, alice.sk, {name: 'alice', cx1: alice.cx1, sig: legacyProof(stranger, 'register', 'alice', alice.cx1)})).status).toBe(403)
     const elsewhere = proof(alice, 'register', 'alice', alice.cx1, 'other.example')
     expect((await claim(mint, alice.sk, {name: 'alice', cx1: alice.cx1, sig: elsewhere})).status).toBe(403)
-    expect((await claim(mint, alice.sk, {name: 'alice', cx1: alice.cx1, sig: proof(alice, 'unregister', 'alice')})).status).toBe(403)
+    expect((await claim(mint, alice.sk, {name: 'alice', cx1: alice.cx1, sig: legacyProof(alice, 'unregister', 'alice')})).status).toBe(403)
     expect(mint.moneyer.store.zapName('alice')).toBeNull()
 
     expect((await claim(mint, alice.sk, {name: 'alice', cx1: alice.cx1}, alice)).status).toBe(200)
@@ -250,20 +254,19 @@ describe('a name with a share', () => {
     await claim(mint, alice.sk, {name: 'alice', cx1: alice.cx1}, alice)
     const pay = await payRequestOf(mint, 'alice')
     expect(pay.callback).toBe(`http://${HOST}/z/cb/alice`)
-    expect(pay.withdrawLink).toBe(`http://${HOST}/w`)
+    expect(pay.lnurlcash).toMatchObject({withdrawLink: `http://${HOST}/w`})
     expect(pay).not.toHaveProperty('commentAllowed')
     expect(pay.allowsNostr).toBe(true)
     const entries = JSON.parse(pay.metadata as string) as unknown[][]
     expect(entries.some(entry => entry[0] === 'text/cpub' || entry[0] === 'text/xpub')).toBe(false)
     expect(JSON.stringify(pay)).not.toMatch(/cx1[02-9ac-hj-np-z]{20,}/)
-    // mint@'s mint fees, without the address fee only mint@ advertises.
-    expect(entries).toContainEqual(['text/plain', 'Mint fees: 1000,0'])
+    expect(pay.lnurlcash).toMatchObject({fees: {base_msat: 1000, ppm: 0}})
     // A +tag is the same address.
     expect((await payRequestOf(mint, 'alice+coffee')).callback).toBe(`http://${HOST}/z/cb/alice`)
 
     const custodial = holder()
     await claim(mint, custodial.sk, {name: 'bobby'})
-    expect(await payRequestOf(mint, 'bobby')).not.toHaveProperty('withdrawLink')
+    expect(await payRequestOf(mint, 'bobby')).not.toHaveProperty('lnurlcash.withdrawLink')
   })
 
   it('pays each zap to the next key, wrapping only where to look', async () => {
@@ -364,11 +367,12 @@ describe('a name with a share', () => {
 })
 
 describe('an internal transfer (LUD-26)', () => {
-  const send = async (mint: TestMint, name: string, k1: string, amountMsat: number) =>
-    (await (await fetch(`${mint.moneyer.url}/z/cb/${name}?amount=${amountMsat}&k1=${encodeURIComponent(k1)}`)).json()) as Record<
-      string,
-      unknown
-    >
+  const send = async (mint: TestMint, name: string, k1: string, amountMsat: number) => {
+    const response = await fetch(`${mint.moneyer.url}/z/cb/${name}`, {
+      method: 'POST', body: new URLSearchParams({k1, amount: String(amountMsat)})
+    })
+    return (await response.json()) as Record<string, unknown>
+  }
 
   it("credits the whole note, free, to the share's next key, and answers a retry as the first", async () => {
     const {mint} = await start()
@@ -411,13 +415,13 @@ describe('registration at the address (LUD-26)', () => {
   it('registers, moves and unregisters a name its share alone owns', async () => {
     const {mint} = await start()
     const alice = holder()
-    const registered = await address(mint, 'POST', 'Alice', {cx1: alice.cx1, sig: proof(alice, 'register', 'alice')})
+    const registered = await address(mint, 'POST', 'alice', {cx1: alice.cx1, sig: proof(alice, 'register', 'alice')})
     expect(registered).toMatchObject({status: 200, cors: '*', body: {status: 'OK'}})
     expect(mint.moneyer.store.zapName('alice')).toMatchObject({pubkey: null, cx1: alice.cx1})
     // No Nostr key owns it: no NIP-05, no zaps, but a Lightning Address all the same.
     expect(await (await fetch(`${mint.moneyer.url}/.well-known/nostr.json?name=alice`)).json()).toEqual({names: {}})
     const pay = await payRequestOf(mint, 'alice')
-    expect(pay.withdrawLink).toBe(`http://${HOST}/w`)
+    expect(pay.lnurlcash).toMatchObject({withdrawLink: `http://${HOST}/w`})
     expect(pay).not.toHaveProperty('allowsNostr')
 
     const next = holder()
@@ -472,14 +476,19 @@ describe('registration at the address (LUD-26)', () => {
     expect(mint.moneyer.store.noteById(keyAt(mallory, 0))).toBeNull()
   })
 
-  it('takes a melt of a note of this mint as payment of the address fee', async () => {
+  it.each([21_000, 21_500])('takes a %i msat note of this mint as payment of the address fee', async amountMsat => {
     const {mint} = await start({namePriceMsat: 21_000})
     const alice = holder()
     const pr = (await address(mint, 'POST', 'alice', {cx1: alice.cx1, sig: proof(alice, 'register', 'alice')})).body.pr as string
     const k1 = freshK1()
-    mint.moneyer.store.creditNote(noteIdOf(k1), 21_000)
+    mint.moneyer.store.creditNote(noteIdOf(k1), amountMsat)
     const melted = (await (await fetch(`${mint.moneyer.url}/w/cb?k1=${k1}&pr=${pr}`)).json()) as Record<string, unknown>
-    expect(melted).toEqual({status: 'OK'})
+    expect(melted).toMatchObject({status: 'OK', pr, verify: expect.any(String)})
+    const verify = new URL(melted.verify as string)
+    const receipt = await (await fetch(`${mint.moneyer.url}${verify.pathname}`)).json() as {settled: boolean; preimage: string}
+    expect(receipt.settled).toBe(true)
+    expect(bytesToHex(sha256(hexToBytes(receipt.preimage)))).toBe(decodeBolt11(pr).paymentHashHex)
+    expect(await (await fetch(`${mint.moneyer.url}/w/cb?k1=${k1}&pr=${pr}`)).json()).toEqual(melted)
     expect(mint.moneyer.store.noteById(noteIdOf(k1))?.state).toBe('burned')
     expect(mint.moneyer.store.zapName('alice')).toMatchObject({cx1: alice.cx1, paidMsat: 21_000})
     // never routed: the node paid nothing
@@ -511,7 +520,7 @@ describe('registration at the address (LUD-26)', () => {
   it('holds a name for its address fee, and publishes it once paid', async () => {
     const {mint} = await start({namePriceMsat: 21_000})
     const mintPay = await payRequestOf(mint, 'mint')
-    expect(JSON.parse(mintPay.metadata as string)).toContainEqual(['text/plain', 'Mint fees: 1000,0,21000'])
+    expect(mintPay.lnurlcash).toMatchObject({fees: {base_msat: 1000, ppm: 0}})
     const alice = holder()
     const held = await address(mint, 'POST', 'alice', {cx1: alice.cx1, sig: proof(alice, 'register', 'alice')})
     expect(held.body.status).toBe('OK')
@@ -523,7 +532,7 @@ describe('registration at the address (LUD-26)', () => {
     expect((await claim(mint, rival.sk, {name: 'alice', note: 'x'})).status).toBe(409)
 
     mint.backend.control.settleInvoice(decodeBolt11(pr).paymentHashHex)
-    expect((await payRequestOf(mint, 'alice')).withdrawLink).toBe(`http://${HOST}/w`)
+    expect((await payRequestOf(mint, 'alice')).lnurlcash).toMatchObject({withdrawLink: `http://${HOST}/w`})
     expect(mint.moneyer.store.zapName('alice')).toMatchObject({cx1: alice.cx1, paidMsat: 21_000})
   })
 
@@ -576,7 +585,7 @@ describe('a name from before LUD-26', () => {
     mint.moneyer.store.buyZapName({name: 'carol', pubkey: old.pubkey, paidMsat: 0, cx1: old.cx1})
     const pay = await payRequestOf(mint, 'carol')
     expect(JSON.stringify(pay)).not.toContain(old.cx1)
-    expect(pay.withdrawLink).toBe(`http://${HOST}/w`)
+    expect(pay.lnurlcash).toMatchObject({withdrawLink: `http://${HOST}/w`})
     const paymentHash = await invoice(mint, 'carol', 21_000)
     mint.backend.control.settleInvoice(paymentHash)
     const expected = bytesToHex(deriveNotePubkey(old.branchPubkey, old.chainCode, NOTE_PURPOSE_LIGHTNING_ADDRESS, 0))
@@ -589,7 +598,7 @@ describe('a name from before LUD-26', () => {
     const old = legacy()
     mint.moneyer.store.buyZapName({name: 'carol', pubkey: old.pubkey, paidMsat: 0, cx1: old.cx1})
     const share = holder()
-    const sig = bytesToHex(schnorr.sign(sha256(utf8ToBytes(message('update', 'carol', share.cx1))), old.branchKey, new Uint8Array(32)))
+    const sig = bytesToHex(schnorr.sign(addressProofDigest('update', HOST, 'carol', share.cx1), old.branchKey, new Uint8Array(32)))
     const moved = await address(mint, 'PUT', 'carol', {cx1: share.cx1, sig, newsig: proof(share, 'register', 'carol', share.cx1)})
     expect(moved.body).toEqual({status: 'OK'})
     expect(mint.moneyer.store.zapName('carol')).toMatchObject({cx1: share.cx1, pubkey: old.pubkey, nextIndex: 0})
@@ -650,7 +659,7 @@ describe('the LUD-26 vectors', () => {
     expect(ok('update', first.proofKeys(), r.update.sig.sig, r.new_cx1)).toBe(true)
     expect(ok('register', second.proofKeys(), r.update.newsig.sig, r.new_cx1)).toBe(true)
     expect(ok('unregister', second.proofKeys(), r.unregister.sig)).toBe(true)
-    expect(registrationMessage('register', r.domain, r.username, r.cx1)).toBe(r.register.message)
+    expect(bytesToHex(addressProofDigest('register', r.domain, r.username, r.cx1))).toBe(r.register.digest)
     // bound to its cx1, action, username and domain
     expect(ok('register', first.proofKeys(), r.register.sig, r.new_cx1)).toBe(false)
     expect(ok('unregister', first.proofKeys(), r.register.sig)).toBe(false)

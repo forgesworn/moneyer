@@ -29,7 +29,6 @@ import {
   rotateNote,
   toBech32Lnurl,
   verifyNoteSignatureForKey,
-  withinMintFeeBand,
   withNewK1,
   AmbiguousMutationError,
   NoteSpentError,
@@ -39,7 +38,8 @@ import {
   type MintAddressInfo,
   type MintFee,
   type PayRequestInfo
-} from '@lnurlcash/kit'
+} from '@lnurlcash/kit-next'
+import {verifyNoteSignatureForKey as verifyHistoricalCertificate} from '@lnurlcash/kit'
 import {MINT_KNOWS, MINT_KNOWS_HEADING} from '../../src/privacy.ts'
 import {decodeSpend} from '../../src/spend.ts'
 import {icons} from './icons.ts'
@@ -57,8 +57,9 @@ const certifiesNote = (k1: string, domain: string, amountMsat: number, signature
   const spend = decodeSpend(k1)
   const q = spend ? Array.from(spend.outputKey, byte => byte.toString(16).padStart(2, '0')).join('') : null
   return Boolean(
-    (q && verifyNoteSignatureForKey(q, domain, amountMsat, signature, mintPubkey)) ||
-      (isPreimage(k1) && verifyNoteSignatureForKey(hashK1(k1), domain, amountMsat, signature, mintPubkey))
+    (q && (verifyNoteSignatureForKey(q, domain, amountMsat, signature, mintPubkey) !== null ||
+      verifyHistoricalCertificate(q, domain, amountMsat, signature, mintPubkey))) ||
+      (isPreimage(k1) && verifyHistoricalCertificate(hashK1(k1), domain, amountMsat, signature, mintPubkey))
   )
 }
 
@@ -879,7 +880,7 @@ const viewMint = (): void => {
           // Named by the bare h: the kit reads a mint's echo of a bare hex
           // as an h and turns it into the note's Q, so the commitment below
           // is compared as that Q.
-          const invoice = await requestInvoiceShort(p.callback, gross, h)
+          const invoice = await requestInvoiceShort(p, gross, h)
           const committedAmount = invoice.mint?.amountMsat
           // LUD-25 does not specify whether a mint rounds its advertised
           // millisatoshi fee up to a whole sat. Accept either reading of
@@ -889,7 +890,8 @@ const viewMint = (): void => {
             committedAmount !== undefined &&
             Number.isSafeInteger(committedAmount) &&
             committedAmount > 0 &&
-            (fee ? withinMintFeeBand(gross, committedAmount, fee) : committedAmount === gross)
+            committedAmount === invoice.creditMsat &&
+            committedAmount >= applyMintFee(gross, fee)
           const committed = Boolean(
             invoice.mintToHash === true &&
             invoice.verify !== undefined &&
@@ -927,7 +929,7 @@ const viewMint = (): void => {
             ).join('')
           : undefined
         const invoice = await requestInvoice(
-          p.callback,
+          p,
           gross,
           secret ? hashK1(secret) : undefined
         )
@@ -938,6 +940,7 @@ const viewMint = (): void => {
           pr: invoice.pr,
           verifyUrl: invoice.verify,
           grossMsat: gross,
+          ...(invoice.creditMsat !== undefined ? {creditMsat: invoice.creditMsat} : {}),
           ...(secret && invoice.mintToHash === true ? {namedSecret: secret} : {})
         })
       })
@@ -950,6 +953,7 @@ const viewInvoice = (args: {
   pr: string
   verifyUrl: string
   grossMsat: number
+  creditMsat?: number
   bound?: PendingBoundMint
   // A note named without a signed receipt: the mint credits this secret
   // rather than the payment preimage, so verify is only being watched for
@@ -963,6 +967,7 @@ const viewInvoice = (args: {
     const body = el(`<div class="stack center">
       <div class="rubric">The invoice</div>
       <div class="amount"><span>${sats(args.grossMsat)}</span><span class="unit">sat</span></div>
+      ${args.bound || args.creditMsat !== undefined ? `<p>You receive ${sats(args.bound?.amountMsat ?? args.creditMsat!)} sat.</p>` : ''}
       <p class="warn">Pay from any Lightning wallet - tap the QR to open one on this device. Your note is struck here the moment it settles.</p>
       <button class="btn" data-copy>${icons.copy}<span>Copy invoice</span></button>
       <button class="btn btn-ghost" data-check-now>${icons.refresh}<span>Checking payment…</span></button>
@@ -1004,7 +1009,7 @@ const viewInvoice = (args: {
                 receipt.amountMsat,
                 receipt.signature,
                 mintPubkey
-              )
+              ) !== null
           )
           if (!valid) throw new Error('The settled receipt does not match or authenticate this note.')
           claimed = true

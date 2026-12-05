@@ -1,6 +1,8 @@
 import {DatabaseSync} from 'node:sqlite'
+import {randomBytes} from 'node:crypto'
 import {sha256} from '@noble/hashes/sha2.js'
 import {bytesToHex, utf8ToBytes} from '@noble/hashes/utils.js'
+import {minimumMeltMsat} from './melt.ts'
 import {bearerNoteId} from './spend.ts'
 import {shareOnFile} from './shares.ts'
 
@@ -98,6 +100,9 @@ export const swapFingerprint = (args: {
       )
     )
   )
+
+export const noteSwapFingerprint = (inputs: string[], outputs: string[], amounts: number[]): string =>
+  bytesToHex(sha256(utf8ToBytes(JSON.stringify(['swap', [...inputs].sort(), outputs, amounts]))))
 
 // What the mint owes, as /stats and the operator CLI report it.
 export type Liabilities = {
@@ -256,6 +261,10 @@ export class NoteStore {
         outputs TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS verification_tokens (
+        payment_hash TEXT PRIMARY KEY,
+        token TEXT NOT NULL UNIQUE
+      );
       CREATE TABLE IF NOT EXISTS melts (
         payment_hash TEXT PRIMARY KEY,
         note_id TEXT NOT NULL,
@@ -345,6 +354,10 @@ export class NoteStore {
         created_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS address_holds_name ON address_holds (name);
+      CREATE TABLE IF NOT EXISTS address_fee_preimages (
+        payment_hash TEXT PRIMARY KEY REFERENCES address_holds(payment_hash) ON DELETE CASCADE,
+        preimage TEXT NOT NULL
+      );
     `)
     this.tx(() => {
       const insert = this.db.prepare('INSERT OR IGNORE INTO accepted_keys (x_only, created_at) VALUES (?, ?)')
@@ -504,7 +517,7 @@ export class NoteStore {
   // inputs are already burned. Without provenance the mint can only say
   // "already spent", and a wallet that believes it drops the only copy of
   // a secret the mint really did mint a note against.
-  swap(inputIds: string[], outputs: Array<{id: string; amountMsat: number}>, fingerprint?: string): void {
+  swap(inputIds: string[], outputs: Array<{id: string; amountMsat: number}>, fingerprint?: string, createdAt = Date.now()): void {
     this.tx(() => {
       // Every input is checked before any is burned, so a note named twice
       // would pass both checks and be counted twice by the caller.
@@ -518,7 +531,7 @@ export class NoteStore {
       if (fingerprint !== undefined) {
         this.db
           .prepare('INSERT OR REPLACE INTO swaps (fingerprint, outputs, created_at) VALUES (?, ?, ?)')
-          .run(fingerprint, JSON.stringify(outputs.map(output => [output.id, output.amountMsat])), Date.now())
+          .run(fingerprint, JSON.stringify(outputs.map(output => [output.id, output.amountMsat])), createdAt)
       }
     })
   }
@@ -527,13 +540,33 @@ export class NoteStore {
   // Provenance is recorded rather than inferred on purpose: matching on
   // "a note exists at h" alone would let anyone holding a burned k1 and
   // any outstanding note id draw a success out of the mint.
-  swapByFingerprint(fingerprint: string): Array<{id: string; amountMsat: number}> | null {
-    const row = this.db.prepare('SELECT outputs FROM swaps WHERE fingerprint = ?').get(fingerprint) as
-      | {outputs: string}
+  swapByFingerprint(fingerprint: string): {outputs: Array<{id: string; amountMsat: number}>; createdAt: number} | null {
+    const row = this.db.prepare('SELECT outputs, created_at FROM swaps WHERE fingerprint = ?').get(fingerprint) as
+      | {outputs: string; created_at: number}
       | undefined
     if (!row) return null
     const parsed = JSON.parse(row.outputs) as Array<[string, number]>
-    return parsed.map(([id, amountMsat]) => ({id, amountMsat}))
+    return {outputs: parsed.map(([id, amountMsat]) => ({id, amountMsat})), createdAt: row.created_at}
+  }
+
+  verificationToken(paymentHash: string): string {
+    this.db.prepare('INSERT INTO verification_tokens (payment_hash, token) VALUES (?, ?) ON CONFLICT(payment_hash) DO NOTHING')
+      .run(paymentHash, randomBytes(32).toString('hex'))
+    return this.verificationTokenFor(paymentHash)!
+  }
+
+  verificationTokenFor(paymentHash: string): string | null {
+    const row = this.db.prepare('SELECT token FROM verification_tokens WHERE payment_hash = ?').get(paymentHash) as
+      | {token: string}
+      | undefined
+    return row?.token ?? null
+  }
+
+  verifiedPaymentHash(token: string): string | null {
+    const row = this.db.prepare('SELECT payment_hash FROM verification_tokens WHERE token = ?').get(token) as
+      | {payment_hash: string}
+      | undefined
+    return row?.payment_hash ?? null
   }
 
   // Reserves a note for a melt and records the melt, atomically. The melts
@@ -541,7 +574,7 @@ export class NoteStore {
   // same invoice may be retried only once it was restored - the funding
   // source confirmed nothing went out - and the retry takes over its row.
   // One that paid, or is still unresolved, refuses the reservation.
-  markPending(noteId: string, paymentHash: string, pr: string, amountMsat: number): void {
+  markPending(noteId: string, paymentHash: string, pr: string, amountMsat: number, issueVerify = false): void {
     this.tx(() => {
       this.assertOutstanding(noteId)
       const written = this.db
@@ -554,6 +587,10 @@ export class NoteStore {
         )
         .run(paymentHash, noteId, pr, amountMsat, Date.now())
       if (written.changes !== 1) throw new InvoiceUsedError('an earlier melt already used this invoice')
+      if (issueVerify) {
+        this.db.prepare('DELETE FROM verification_tokens WHERE payment_hash = ?').run(paymentHash)
+        this.verificationToken(paymentHash)
+      }
       this.setNoteState(noteId, 'pending')
     })
   }
@@ -620,11 +657,16 @@ export class NoteStore {
     grossMsat: number,
     netMsat: number,
     outputId: string | null = null,
-    outputNamed: string | null = outputId
+    outputNamed: string | null = outputId,
+    issueVerify = false
   ): void {
     this.tx(() => {
       this.assertOutputIdFree(paymentHash)
       if (outputId !== null) this.assertOutputIdFree(outputId)
+      if (issueVerify && outputId !== null && this.reservedMintOutput(outputId)) {
+        throw new OutputCollisionError('The output belongs to a registered share.')
+      }
+      if (issueVerify) this.verificationToken(paymentHash)
       this.db
         .prepare(
           'INSERT INTO mint_invoices (payment_hash, pr, gross_msat, net_msat, settled, created_at, output_id, output_named, payment_q) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)'
@@ -707,7 +749,16 @@ export class NoteStore {
   // Conditional on STILL unsettled: a settle landing between the sweep's
   // check and this delete must win, always.
   deleteUnsettledMintInvoice(paymentHash: string): void {
-    this.db.prepare('DELETE FROM mint_invoices WHERE payment_hash = ? AND settled = 0').run(paymentHash)
+    this.tx(() => {
+      const invoice = this.mintInvoiceByHash(paymentHash)
+      if (!invoice || invoice.settled) return
+      if (invoice.outputId !== null && !this.noteById(invoice.outputId)) {
+        this.insertNote(invoice.outputId, 0)
+        this.setNoteState(invoice.outputId, 'burned')
+      }
+      this.db.prepare('DELETE FROM verification_tokens WHERE payment_hash = ?').run(paymentHash)
+      this.db.prepare('DELETE FROM mint_invoices WHERE payment_hash = ? AND settled = 0').run(paymentHash)
+    })
   }
 
   // Paying a mint invoice is what brings its note into existence. Safe to
@@ -738,11 +789,14 @@ export class NoteStore {
     zapRequest: string | null
     cx1?: string | null
   }): void {
-    this.db
-      .prepare(
-        'INSERT INTO zap_invoices (payment_hash, name, recipient, pr, gross_msat, net_msat, zap_request, settled, created_at, cx1) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)'
-      )
-      .run(row.paymentHash, row.name, row.recipient, row.pr, row.grossMsat, row.netMsat, row.zapRequest, Date.now(), row.cx1 ?? null)
+    this.tx(() => {
+      this.verificationToken(row.paymentHash)
+      this.db
+        .prepare(
+          'INSERT INTO zap_invoices (payment_hash, name, recipient, pr, gross_msat, net_msat, zap_request, settled, created_at, cx1) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)'
+        )
+        .run(row.paymentHash, row.name, row.recipient, row.pr, row.grossMsat, row.netMsat, row.zapRequest, Date.now(), row.cx1 ?? null)
+    })
   }
 
   private zapRow(row: Record<string, unknown>): ZapInvoiceRow {
@@ -781,7 +835,10 @@ export class NoteStore {
   }
 
   deleteUnsettledZapInvoice(paymentHash: string): void {
-    this.db.prepare('DELETE FROM zap_invoices WHERE payment_hash = ? AND settled = 0').run(paymentHash)
+    this.tx(() => {
+      const deleted = this.db.prepare('DELETE FROM zap_invoices WHERE payment_hash = ? AND settled = 0').run(paymentHash)
+      if (deleted.changes !== 0) this.db.prepare('DELETE FROM verification_tokens WHERE payment_hash = ?').run(paymentHash)
+    })
   }
 
   // The note comes into being and the events that announce it are parked
@@ -907,6 +964,42 @@ export class NoteStore {
     })
   }
 
+  usernameForShare(cx1: string): string | null {
+    const now = Date.now()
+    const row = this.db.prepare(`
+      SELECT name FROM zap_names WHERE cx1 = ?
+      UNION ALL
+      SELECT name FROM address_holds WHERE cx1 = ? AND settled = 0 AND expires_at > ?
+      LIMIT 1
+    `).get(cx1, cx1, now) as {name: string} | undefined
+    return row?.name ?? null
+  }
+
+  private reservedShareKeys = new Map<string, {index: number; keys: Set<string>}>()
+
+  reservedMintOutput(outputId: string): boolean {
+    const next = new Map<string, {index: number; keys: Set<string>}>()
+    let reserved = false
+    for (const name of this.zapNames()) {
+      if (!name.cx1) continue
+      let reservation = this.reservedShareKeys.get(name.cx1)
+      if (!reservation || reservation.index !== name.nextIndex) {
+        const share = shareOnFile(name.cx1)
+        if (!share) continue
+        const keys = new Set<string>()
+        for (let offset = 0; offset < 20; offset++) {
+          const key = share.noteAt(name.nextIndex + offset)
+          if (key) keys.add(key)
+        }
+        reservation = {index: name.nextIndex, keys}
+      }
+      next.set(name.cx1, reservation)
+      if (reservation.keys.has(outputId)) reserved = true
+    }
+    this.reservedShareKeys = next
+    return reserved
+  }
+
   // ---- LUD-26 registration ----
 
   // Has this share's x(P) ever been accepted here?
@@ -970,7 +1063,10 @@ export class NoteStore {
 
   // A registration that waits on its address fee. The key is accepted now:
   // the proof has been seen, so it must never apply again.
-  holdAddress(args: {paymentHash: string; pr: string; name: string; cx1: string; feeMsat: number; expiresAt: number; nowMs?: number}): void {
+  holdAddress(args: {
+    paymentHash: string; pr: string; name: string; cx1: string; feeMsat: number; expiresAt: number;
+    nowMs?: number; preimageHex?: string
+  }): void {
     this.tx(() => {
       if (this.nameTaken(args.name, args.nowMs ?? Date.now())) throw new NameTakenError()
       this.acceptKey(args.cx1)
@@ -979,6 +1075,10 @@ export class NoteStore {
           'INSERT INTO address_holds (payment_hash, pr, name, cx1, fee_msat, expires_at, settled, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?)'
         )
         .run(args.paymentHash, args.pr, args.name.toLowerCase(), args.cx1, args.feeMsat, args.expiresAt, Date.now())
+      if (args.preimageHex) {
+        this.db.prepare('INSERT INTO address_fee_preimages (payment_hash, preimage) VALUES (?, ?)')
+          .run(args.paymentHash, args.preimageHex)
+      }
     })
   }
 
@@ -1026,6 +1126,7 @@ export class NoteStore {
     return this.tx(() => {
       const hold = this.holdByHash(paymentHash)
       if (!hold || hold.settled) return null
+      this.db.prepare('DELETE FROM address_fee_preimages WHERE payment_hash = ?').run(paymentHash)
       return this.completeHold(hold, nowMs)
     })
   }
@@ -1037,13 +1138,23 @@ export class NoteStore {
     return this.tx(() => {
       const hold = this.holdByHash(paymentHash)
       if (!hold || hold.settled || hold.expiresAt <= nowMs) throw new HoldUnavailableError('that address fee invoice is no longer payable')
+      if (!this.addressFeePreimage(paymentHash)) throw new HoldUnavailableError('pay this invoice from a Lightning wallet')
       const note = this.assertOutstanding(noteId)
-      if (note.amountMsat !== hold.feeMsat) {
+      if (hold.feeMsat < minimumMeltMsat(note.amountMsat) || hold.feeMsat > note.amountMsat) {
         throw new HoldUnavailableError(`the note is worth ${note.amountMsat} msat and the address fee is ${hold.feeMsat} msat`)
       }
       this.setNoteState(noteId, 'burned')
+      this.db.prepare(`INSERT INTO melts (payment_hash, note_id, pr, amount_msat, outcome, created_at, resolved_at)
+        VALUES (?, ?, ?, ?, 'paid', ?, ?)`).run(paymentHash, noteId, hold.pr, note.amountMsat, nowMs, nowMs)
+      this.verificationToken(paymentHash)
       return this.completeHold(hold, nowMs)
     })
+  }
+
+  addressFeePreimage(paymentHash: string): string | null {
+    const row = this.db.prepare('SELECT preimage FROM address_fee_preimages WHERE payment_hash = ?')
+      .get(paymentHash) as {preimage: string} | undefined
+    return row?.preimage ?? null
   }
 
   deleteUnsettledHold(paymentHash: string): void {

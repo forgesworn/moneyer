@@ -7,6 +7,8 @@ import {
 } from './backends/types.ts'
 import type {NoteStore} from './store.ts'
 
+export const minimumMeltMsat = (valueMsat: number): number => valueMsat - valueMsat % 1000
+
 // The callback waits a short while for runMelt's outcome so it can answer a
 // payment that cleanly failed with its reason; past that window it replies
 // OK and everything here carries on after the reply, the note's fate hanging

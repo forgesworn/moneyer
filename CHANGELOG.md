@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+Adopt LUD-25 and LUD-26 as exercised by `lnurlcash-conformance` 0.19.0.
+Swaps use POST and conserve value. Mint quotes give the exact note credit,
+certificates include their signing time, and new verification URLs use
+opaque tokens. Upgrade wallets before switching the mint wire format.
+
 ## 0.23.2 - 2026-11-16
 
 - Use padded URL-safe Base64 for payment hashes in LND REST tracking paths.

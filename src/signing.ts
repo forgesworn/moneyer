@@ -1,6 +1,7 @@
 import {sha256} from '@noble/hashes/sha2.js'
 import {secp256k1} from '@noble/curves/secp256k1.js'
 import {bytesToHex, hexToBytes, utf8ToBytes} from '@noble/hashes/utils.js'
+import {encodeCs1WithAmount, noteSignatureDigestForKey} from '@lnurlcash/kit-next'
 
 // LUD-25 offline verification, from the SERVICE side. The construction is
 // the standard "Lightning Signed Message" wrapping over
@@ -57,6 +58,7 @@ export const recoversToPubkey = (digest: Uint8Array, signatureHex: string, pubke
 export type NoteSigner = {
   pubkey: string
   sign: (noteId: string, domain: string, amountMsat: number) => string
+  certify: (noteId: string, domain: string, amountMsat: number, signedAt: number) => string
 }
 
 // Signs with the mint's own dedicated key, in process. The reference mint
@@ -70,6 +72,11 @@ export const createNoteSigner = (privateKeyHex: string): NoteSigner => {
   const pubkey = bytesToHex(secp256k1.getPublicKey(priv, true))
   return {
     pubkey,
+    certify: (noteId, domain, amountMsat, signedAt) => {
+      const digest = noteSignatureDigestForKey(noteId, domain, amountMsat, signedAt)
+      const signature = signDigestRecoverable(digest, privateKeyHex)
+      return encodeCs1WithAmount(amountMsat, hexToBytes(signature), signedAt)
+    },
     sign: (noteId, domain, amountMsat) => {
       // noble v2 emits recovery_id || r || s; the LUD-25 wire layout is
       // r || s || recovery_id, so the leading byte moves to the back.

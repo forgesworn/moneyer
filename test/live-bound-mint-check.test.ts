@@ -73,7 +73,7 @@ describe('the resumable live bound-mint check', () => {
     expect(result).toMatchObject({
       stage: 'retired',
       grossMsat: 56_000,
-      netMsat: 50_000,
+      netMsat: 50_944,
       paymentPreimageValidated: true,
       receiptSignatureValidated: true,
       refundSettled: true

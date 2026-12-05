@@ -77,6 +77,7 @@
   },
   "dependencies": {
     "@lnurlcash/kit": "0.21.2",
+    "@lnurlcash/kit-next": "npm:@lnurlcash/kit@0.22.0",
     "@noble/curves": "^2.3.0",
     "@noble/hashes": "^2.3.0",
     "@scure/base": "^1.2.4",
@@ -90,7 +91,7 @@
     "@types/node": "^24.0.0",
     "animejs": "^4.0.0",
     "happy-dom": "^21.0.4",
-    "lnurlcash-conformance": "0.16.2",
+    "lnurlcash-conformance": "0.19.0",
     "playwright": "^1.62.1",
     "typescript": "^5.7.0",
     "uqr": "^0.1.2",

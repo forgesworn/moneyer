@@ -1,5 +1,5 @@
 import {afterEach, describe, expect, it} from 'vitest'
-import {buildNoteUrl, hashK1, meltNote, fetchNoteInfo, PendingNoteError} from '@lnurlcash/kit'
+import {buildNoteUrl, hashK1, meltNote, fetchNoteInfo} from '@lnurlcash/kit-next'
 import {fakeBolt11} from '../src/backends/fake-bolt11.ts'
 import {InvoiceUsedError, NoteStore} from '../src/store.ts'
 import {createMoneyer} from '../src/server.ts'
@@ -32,12 +32,12 @@ const meltOnce = async (mint: TestMint, amountMsat = 21_000) => {
 }
 
 // The callback's raw answer, for melts the mint refuses outright.
-const meltAnswer = async (mint: TestMint, amountMsat = 21_000) => {
+const meltAnswer = async (mint: TestMint, amountMsat = 21_000, invoiceMsat = amountMsat) => {
   const k1 = freshK1()
   mint.moneyer.store.creditNote(noteIdOf(k1), amountMsat)
   const info = await fetchNoteInfo(buildNoteUrl(`${mint.moneyer.url}/w`, k1, amountMsat))
   const paymentHash = hashK1(freshK1())
-  const pr = fakeBolt11({amountMsat, paymentHashHex: paymentHash})
+  const pr = fakeBolt11({amountMsat: invoiceMsat, paymentHashHex: paymentHash})
   const body = (await fetch(`${info.callback}?k1=${k1}&pr=${pr}`).then(r => r.json())) as {status: string; reason?: string}
   return {k1, noteId: noteIdOf(k1), paymentHash, body}
 }
@@ -45,29 +45,40 @@ const meltAnswer = async (mint: TestMint, amountMsat = 21_000) => {
 const noteState = (mint: TestMint, noteId: string) => mint.moneyer.store.noteById(noteId)?.state
 
 describe('a note that is not a whole sat', () => {
-  // LUD-25: minWithdrawable and maxWithdrawable are both the note's value,
-  // and a melt for any other amount MUST be refused, the whole-sat floor too.
-  it('advertises its exact value as both bounds and melts only for that', async () => {
+  it('offers the whole-sat floor and refuses invoices outside the bounds', async () => {
     active = await startMint()
     const k1 = freshK1()
     active.moneyer.store.creditNote(noteIdOf(k1), 94_900)
     const info = await fetchNoteInfo(buildNoteUrl(`${active.moneyer.url}/w`, k1, 94_900))
     expect(info.maxWithdrawable).toBe(94_900)
-    expect(info.minWithdrawable).toBe(94_900)
+    expect(info.minWithdrawable).toBe(94_000)
 
-    // The floor, below it, or above the value: refused, note untouched.
-    for (const wrong of [94_000, 93_000, 95_000, 94_901]) {
+    for (const wrong of [93_999, 94_901]) {
       const res = await fetch(`${info.callback}?k1=${k1}&pr=${fakeBolt11({amountMsat: wrong, paymentHashHex: hashK1(freshK1())})}`)
       const body = (await res.json()) as {status: string; reason?: string}
       expect(body.status).toBe('ERROR')
-      expect(body.reason).toMatch(/exactly 94900 msat/)
+      expect(body.reason).toMatch(/between 94000 and 94900 msat/)
     }
     expect(noteState(active, noteIdOf(k1))).toBe('outstanding')
+  })
 
+  it.each([94_000, 94_400, 94_900])('burns the whole note when melting into a %i msat invoice', async amountMsat => {
+    active = await startMint()
+    const k1 = freshK1()
+    active.moneyer.store.creditNote(noteIdOf(k1), 94_900)
+    const info = await fetchNoteInfo(buildNoteUrl(`${active.moneyer.url}/w`, k1, 94_900))
     const paymentHash = hashK1(freshK1())
-    await meltNote(info.callback, k1, fakeBolt11({amountMsat: 94_900, paymentHashHex: paymentHash}))
+    await meltNote(info.callback, k1, fakeBolt11({amountMsat, paymentHashHex: paymentHash}))
     await waitFor(() => noteState(active!, noteIdOf(k1)) === 'burned')
     expect(active.moneyer.store.meltByHash(paymentHash)).toMatchObject({amountMsat: 94_900, outcome: 'paid'})
+    expect(active.backend.control.sentAmountMsat(paymentHash)).toBeNull()
+  })
+
+  it('refuses an explicitly zero-valued invoice for a sub-sat note', async () => {
+    active = await startMint()
+    const {body, noteId} = await meltAnswer(active, 900, 0)
+    expect(body.status).toBe('ERROR')
+    expect(noteState(active, noteId)).toBe('outstanding')
   })
 
   it('still demands the exact amount for a whole-sat note', async () => {
@@ -219,7 +230,7 @@ describe('melt discipline', () => {
     expect(restored).not.toHaveProperty('k1')
   })
 
-  it('reports pending then spent by hash, retaining that distinction after restart', async () => {
+  it('keeps pending and burned note lookups at zero across a restart', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'moneyer-spent-hash-'))
     cleanups.push(() => rmSync(dir, {recursive: true, force: true}))
     const dbPath = join(dir, 'mint.sqlite')
@@ -229,7 +240,7 @@ describe('melt discipline', () => {
     await waitFor(() => noteState(mint, noteId) === 'pending')
     for (const lookup of [`h=${hashK1(k1)}`, `k1=${k1}`]) {
       expect(await fetch(`${mint.moneyer.url}/w?${lookup}`).then(r => r.json()))
-        .toEqual({status: 'ERROR', reason: 'pending'})
+        .toMatchObject({maxWithdrawable: 0, minWithdrawable: 0})
     }
 
     mint.backend.control.resolvePayment(paymentHash, 'complete')
@@ -240,16 +251,16 @@ describe('melt discipline', () => {
     expect(noteState(mint, noteId)).toBe('burned')
     for (const lookup of [`h=${hashK1(k1)}`, `k1=${k1}`]) {
       expect(await fetch(`${mint.moneyer.url}/w?${lookup}`).then(r => r.json()))
-        .toEqual({status: 'ERROR', reason: 'already in use'})
+        .toMatchObject({maxWithdrawable: 0, minWithdrawable: 0})
     }
 
     await mint.moneyer.close()
     active = null
     const reborn = (active = await startMint({dbPath}, {backend: mint.backend}))
     expect(await fetch(`${reborn.moneyer.url}/w?h=${hashK1(k1)}`).then(r => r.json()))
-      .toEqual({status: 'ERROR', reason: 'already in use'})
+      .toMatchObject({maxWithdrawable: 0, minWithdrawable: 0})
     expect(await fetch(`${reborn.moneyer.url}/w?h=${hashK1(freshK1())}`).then(r => r.json()))
-      .toEqual({status: 'ERROR', reason: 'Unknown note.'})
+      .toEqual({status: 'ERROR', reason: 'unknown note'})
     expect(noteState(reborn, noteId)).toBe('burned')
   })
 
@@ -337,11 +348,9 @@ describe('melt discipline', () => {
     await meltNote((await fetchNoteInfo(url)).callback, k1, pr)
     await waitFor(() => noteState(mint, noteIdOf(k1)) === 'pending')
 
-    // Informational pending is the reference mint's literal service reason;
-    // the kit itself now classifies it as PendingNoteError (2026-09,
-    // matching lnurlcash-core's Error::NotePending), not a generic
-    // ServiceError the product layer has to interpret.
-    await expect(fetchNoteInfo(url)).rejects.toBeInstanceOf(PendingNoteError)
+    const pendingInfo = await fetchNoteInfo(url)
+    expect(pendingInfo.maxWithdrawable).toBe(0)
+    expect(pendingInfo.c).toBeUndefined()
   })
 
   it('claimMintedNote reports pending rather than throwing once a melt reserves the note', async () => {

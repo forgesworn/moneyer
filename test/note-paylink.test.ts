@@ -42,13 +42,13 @@ describe('a note points back at the mint', () => {
     expect(unknown.payLink).toBeUndefined()
   })
 
-  it('says nothing about the mint on a spent note', async () => {
+  it('preserves the pay link but omits the certificate on a burned note', async () => {
     const mint = (active = await startMint())
     const k1 = freshK1()
     mint.moneyer.store.creditNote(noteIdOf(k1), 21_000)
     mint.moneyer.store.swap([noteIdOf(k1)], [{id: noteIdOf(freshK1()), amountMsat: 21_000}])
     const spent = (await (await fetch(`${mint.moneyer.url}/w?k1=${k1}`)).json()) as Record<string, unknown>
-    expect(spent.status).toBe('ERROR')
-    expect(spent.payLink).toBeUndefined()
+    expect(spent).toMatchObject({maxWithdrawable: 0, payLink: `${mint.moneyer.url}/.well-known/lnurlp/mint`})
+    expect(spent.lnurlcash).not.toHaveProperty('c')
   })
 })
