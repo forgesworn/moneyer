@@ -72,10 +72,10 @@ describe('the script verifier process', () => {
     process.env.FAKE_KERNEL = ''
     active = await startMint({publicOrigin: `https://${multisig.domain}`, scriptVerifier: [process.execPath, FAKE]})
     active.moneyer.store.creditNote(multisig.output_key, 10_000)
-    const url = new URL(`${active.moneyer.url}/w/cb`)
-    url.searchParams.set('k1', multisig.spend)
-    url.searchParams.set('p1', hashK1(freshK1()))
-    expect(((await (await fetch(url)).json()) as {status: string}).status).toBe('OK')
+    const response = await fetch(`${active.moneyer.url}/w/cb`, {
+      method: 'POST', body: new URLSearchParams({k1: multisig.spend, p: hashK1(freshK1())})
+    })
+    expect(await response.json()).toMatchObject({status: 'OK'})
   })
 })
 

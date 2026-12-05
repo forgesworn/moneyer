@@ -18,7 +18,7 @@ import {
   rotateNote,
   settleNote,
   splitNote,
-} from '@lnurlcash/kit'
+} from '@lnurlcash/kit-next'
 import {decodeBolt11} from 'farrier-kit/bolt11'
 import {readFileSync} from 'node:fs'
 import {npubEncode} from 'nostr-tools/nip19'
@@ -26,7 +26,7 @@ import {fakeBolt11} from '../src/backends/fake-bolt11.ts'
 import {createFakeBackend, FAKE_LOCAL_BALANCE_MSAT} from '../src/backends/fake.ts'
 import {createMoneyer} from '../src/server.ts'
 import {MINT_KNOWS, MINT_KNOWS_HEADING} from '../src/privacy.ts'
-import {freshK1, mintFeeBand, startMint, testConfig, waitFor, type TestMint, noteIdOf, certifiesNote} from './helpers.ts'
+import {freshK1, startMint, testConfig, waitFor, type TestMint, noteIdOf, certifiesNote} from './helpers.ts'
 
 // moneyer driven end to end by @lnurlcash/kit - the same client every
 // wallet built on the kit would bring. The kit's own strictness (k1 echo,
@@ -347,7 +347,7 @@ describe('minting', () => {
     const paymentHash = decodeBolt11(invoice.pr).paymentHashHex
     mint.backend.control.settleInvoice(paymentHash)
     const info = await fetchNoteInfo(buildNoteUrl(`${mint.moneyer.url}/w`, secret))
-    expect(info.maxWithdrawable).toBe(mintFeeBand(50_000, fee).minNetMsat)
+    expect(info.maxWithdrawable).toBe(48_750)
   })
 
   it('refuses amounts out of range and dust nets', async () => {
@@ -392,7 +392,7 @@ describe('the informational GET', () => {
     const note = creditNote(mint, 21_000)
     const info = await fetchNoteInfo(note.url)
     await rotateNote(info.callback, note.k1)
-    await expect(fetchNoteInfo(note.url)).rejects.toThrow(NoteSpentError)
+    expect(await fetchNoteInfo(note.url)).toMatchObject({maxWithdrawable: 0, minWithdrawable: 0})
     expect(await probeBurnedNote(note.url)).toBe('gone')
   })
 
@@ -409,12 +409,12 @@ describe('the informational GET', () => {
     )
     const live = await fetchNoteInfo(note.url)
     await rotateNote(live.callback, note.k1)
-    await expect(fetchNoteInfoByHash(`${mint.moneyer.url}/w`, hashK1(note.k1))).rejects.toThrow(NoteSpentError)
+    expect((await fetchNoteInfoByHash(`${mint.moneyer.url}/w`, hashK1(note.k1))).maxWithdrawable).toBe(0)
 
     const both = new URL(`${mint.moneyer.url}/w`)
     both.searchParams.set('k1', note.k1)
     both.searchParams.set('h', hashK1(note.k1))
-    expect(await (await fetch(both)).json()).toMatchObject({status: 'ERROR', reason: 'Unknown note.'})
+    expect(await (await fetch(both)).json()).toMatchObject({status: 'ERROR', reason: 'Specify either k1 or p.'})
   })
 })
 
@@ -454,7 +454,7 @@ describe('mutations', () => {
     const mint = await start()
     const note = creditNote(mint, 10_000)
     const info = await fetchNoteInfo(note.url)
-    await expect(mergeNotes(info.callback, [note.k1, note.k1])).rejects.toThrow(NoteSpentError)
+    await expect(mergeNotes(info.callback, [note.k1, note.k1])).rejects.toThrow(/Duplicate input/)
     expect((await fetchNoteInfo(note.url)).maxWithdrawable).toBe(10_000)
   })
 
@@ -470,18 +470,15 @@ describe('mutations', () => {
     const a = creditNote(mint, 10_000)
     const b = creditNote(mint, 5_000)
     const info = await fetchNoteInfo(a.url)
-    const {rotateNoteWithHash} = await import('@lnurlcash/kit')
+    const {rotateNoteWithHash} = await import('@lnurlcash/kit-next')
     // LUD-25 names this reason: an output already credited is `already in use`.
     await expect(rotateNoteWithHash(info.callback, a.k1, hashK1(b.k1))).rejects.toThrow(/already in use/)
     expect((await fetchNoteInfo(a.url)).maxWithdrawable).toBe(10_000)
   })
 })
 
-describe('split and merge fees', () => {
-  // LUD-25: a fee-advertising mint deducts base_fee_msat from every
-  // split's change (never the requested amount) and refunds (n - 1) base
-  // fees into a merge of n notes. The proportional part is mint-time only.
-  it('deducts the base fee from change and refunds it on merge', async () => {
+describe('swap value', () => {
+  it('conserves the full value across split and merge at a fee-charging mint', async () => {
     const fee = {baseFeeMsat: 1000, feePpm: 5000}
     const mint = await start({mintFee: fee})
     const note = creditNote(mint, 21_000)
@@ -491,21 +488,19 @@ describe('split and merge fees', () => {
     const keptInfo = await fetchNoteInfo(buildNoteUrl(`${mint.moneyer.url}/w`, split.k1))
     expect(keptInfo.maxWithdrawable).toBe(8_000)
     const changeInfo = await fetchNoteInfo(buildNoteUrl(`${mint.moneyer.url}/w`, split.change))
-    expect(changeInfo.maxWithdrawable).toBe(12_000)
+    expect(changeInfo.maxWithdrawable).toBe(13_000)
 
     const merged = await mergeNotes(info.callback, [split.k1, split.change])
     const mergedInfo = await fetchNoteInfo(buildNoteUrl(`${mint.moneyer.url}/w`, merged.k1))
     expect(mergedInfo.maxWithdrawable).toBe(21_000)
   })
 
-  it('refuses a split whose change cannot cover the fee', async () => {
+  it('refuses a split whose last output would be below 1000 msat', async () => {
     const mint = await start({mintFee: {baseFeeMsat: 1000, feePpm: 0}})
     const note = creditNote(mint, 10_000)
     const info = await fetchNoteInfo(note.url)
-    // change before the fee is 500 - cannot cover it
     await expect(splitNote(info.callback, [note.k1], 9_500)).rejects.toThrow(ServiceError)
-    // change would land at exactly nothing
-    await expect(splitNote(info.callback, [note.k1], 9_000)).rejects.toThrow(ServiceError)
+    await expect(splitNote(info.callback, [note.k1], 9_001)).rejects.toThrow(/insufficient value/)
     // the refusals burned nothing
     expect((await fetchNoteInfo(note.url)).maxWithdrawable).toBe(10_000)
   })
@@ -632,23 +627,18 @@ describe('melting', () => {
 })
 
 describe('verify switch', () => {
-  it('serves 404 for verify when disabled, and omits verify URLs', async () => {
+  it('refuses verification by hash and omits mint verification URLs when disabled', async () => {
     const mint = await start({verify: false})
     const pay = await fetchPayRequest(`${mint.moneyer.url}/.well-known/lnurlp/mint`)
     const {invoice} = await requestMintInvoice(pay.callback, 21_000)
     expect(invoice.verify).toBeUndefined()
     const paymentHash = decodeBolt11(invoice.pr).paymentHashHex
     const res = await fetch(`${mint.moneyer.url}/verify/${paymentHash}`)
-    expect(res.status).toBe(404)
+    expect(await res.json()).toEqual({status: 'ERROR', reason: 'Not found'})
   })
 })
 
-describe('a sat-ceilinged mint fee', () => {
-  // dni's lnurl-mint ceilings its fee to a whole sat on purpose, and
-  // LUD-25 does not say whether that is right - the kit's mintFeeBand
-  // accepts both readings. These are the reference's own numbers on the
-  // fee mint.forgesworn.dev advertises: 40_000 gross gives a 1_000 + 40 =
-  // 1_040 msat fee, ceilinged to 2_000.
+describe('millisatoshi-exact mint fees', () => {
   const fee = {baseFeeMsat: 1000, feePpm: 1000}
 
   const mintedValue = async (mint: TestMint): Promise<number> => {
@@ -660,14 +650,11 @@ describe('a sat-ceilinged mint fee', () => {
     return info.maxWithdrawable
   }
 
-  it('withholds what the reference mint withholds', async () => {
-    expect(await mintedValue(await start({mintFee: fee, roundFeeToSat: true}))).toBe(38_000)
+  it('quotes the exact fee with the deprecated rounding setting present', async () => {
+    expect(await mintedValue(await start({mintFee: fee, roundFeeToSat: true}))).toBe(38_960)
   })
 
-  it('advertises a minimum that still nets the dust floor once the fee rounds up', async () => {
-    // Found by the grader on the live mint: grossUp inverts the exact
-    // formula, and with rounding the advertised minimum netted under the
-    // floor, so paying the minimum the mint itself advertised was refused.
+  it('advertises a minimum that still nets the dust floor after fees', async () => {
     const mint = await start({mintFee: {baseFeeMsat: 5000, feePpm: 1000}, roundFeeToSat: true, minMintMsat: 50_000})
     const pay = await fetchPayRequest(`${mint.moneyer.url}/.well-known/lnurlp/mint`)
     const {invoice, secret} = await requestMintInvoice(pay.callback, pay.minSendable)
@@ -678,16 +665,11 @@ describe('a sat-ceilinged mint fee', () => {
     expect(info.maxWithdrawable).toBeGreaterThanOrEqual(50_000)
   })
 
-  it('stays msat-exact only when the operator turns it off', async () => {
-    // Absent is ON. Keeping fractions of a sat is the deliberate choice
-    // now, and it has to be said out loud.
+  it('quotes the same fee with the former setting disabled', async () => {
     expect(await mintedValue(await start({mintFee: fee, roundFeeToSat: false}))).toBe(38_960)
   })
 
-  it('rounds by default, however the mint was built', async () => {
-    // The library and the binary must be the same mint. This is the case
-    // that was wrong: a config with no opinion on rounding used to mean
-    // off here and on through the CLI.
-    expect(await mintedValue(await start({mintFee: fee}))).toBe(38_000)
+  it('quotes the same fee by default', async () => {
+    expect(await mintedValue(await start({mintFee: fee}))).toBe(38_960)
   })
 })

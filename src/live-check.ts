@@ -17,10 +17,9 @@ import {
   requireBoundMintQuote,
   serviceDomainOf,
   validateBoundMintReceipt,
-  withinMintFeeBand,
   type InvoiceResult,
   type VerifyResult
-} from '@lnurlcash/kit'
+} from '@lnurlcash/kit-next'
 import {claimMintedNote} from './claim.ts'
 
 export type LiveCheckStage = 'prepared' | 'quoted' | 'settled' | 'claimed' | 'retiring' | 'retired'
@@ -288,15 +287,12 @@ export const runLiveBoundMintCheck = async (options: LiveBoundMintCheckOptions):
     }
     // Named by the bare h, which the kit reads as a bearer note's h and
     // normalises to its Q on both sides of the comparison below.
-    const quote = await requestInvoiceShort(pay.callback, state.grossMsat, state.h)
+    const quote = await requestInvoiceShort(pay, state.grossMsat, state.h)
     if (!quote.verify || !quote.mint) throw new Error('Mint did not bind this quote to h and a verification URL.')
     const netMsat = quote.mint.amountMsat
     if (!Number.isSafeInteger(netMsat) || netMsat <= 0) throw new Error('Mint committed an invalid net note amount.')
-    const feeAccepted = pay.mintFee
-      ? withinMintFeeBand(state.grossMsat, netMsat, pay.mintFee)
-      : netMsat === state.grossMsat
-    if (!feeAccepted) throw new Error('Mint committed a net amount outside its advertised fee band.')
-    const commitment = requireBoundMintQuote(quote, state.h, netMsat)
+    if (quote.creditMsat !== netMsat) throw new Error('Mint committed a different amount from its quoted credit.')
+    const commitment = requireBoundMintQuote(quote, state.h, state.grossMsat, pay.mintFee)
     if (commitment.signature !== undefined) throw new Error('The pre-payment commitment unexpectedly carries a signature.')
     state = {
       ...state,
@@ -370,30 +366,31 @@ export const runLiveBoundMintCheck = async (options: LiveBoundMintCheckOptions):
       throw new Error('Refund invoice must be amountless so the mint retires the entire test note.')
     }
     const refundPaymentHash = decodeBolt11(refundPr).paymentHashHex
-    const meltVerify = new URL(`/verify/${refundPaymentHash}`, quoted.withdrawLink).toString()
     // Persist the exact refund invoice before asking the mint to pay it.
     // A crash after the callback can therefore resume without inventing a
     // second payment target or losing the note secret.
-    state = {...state, stage: 'retiring', refundPr, refundPaymentHash, meltVerify}
+    state = {...state, stage: 'retiring', refundPr, refundPaymentHash}
     await replaceState(options.statePath, state)
   }
 
   if (state.stage === 'retiring') {
-    if (!state.noteCallback || !state.refundPr || !state.meltVerify) {
+    if (!state.noteCallback || !state.refundPr) {
       throw new Error('Retiring live-check state is incomplete.')
     }
-    let verification = await existingVerification(state.meltVerify)
+    let verification = state.meltVerify ? await existingVerification(state.meltVerify) : null
     if (verification === null) {
       try {
         const result = await meltNote(state.noteCallback, quoted.secret, state.refundPr)
         if (result.verify && result.verify !== state.meltVerify) {
-          throw new Error('Mint returned a different verification URL for the refund melt.')
+          state = {...state, meltVerify: result.verify}
+          await replaceState(options.statePath, state)
         }
       } catch (error) {
         if (!(error instanceof PendingNoteError) && !(error instanceof NoteSpentError)) throw error
       }
-      verification = await existingVerification(state.meltVerify)
+      if (state.meltVerify) verification = await existingVerification(state.meltVerify)
     }
+    if (!state.meltVerify) throw new Error('The mint has not supplied a verification URL for the refund yet.')
     if (!verification?.settled) {
       try {
         verification = await waitForSettled(state.meltVerify, timeoutMs, pollMs)

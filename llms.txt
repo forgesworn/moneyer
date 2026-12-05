@@ -53,21 +53,17 @@ Client library to build against a mint: @lnurlcash/kit
    (clearnet and onion), a cw1 is checked for leaf version, OP_SUCCESSx and
    Unix-time claims, and only bearer hashlock leaves are evaluated in
    process; other leaves need MoneyerDeps.scriptVerifier.
-3. p1/p2 (older names h/h2, still accepted; both spellings of one output
-   must agree) are WALLET-supplied hashes or cp1 keys; the mint never generates a
-   replacement secret, and refuses output ids that already exist as
-   notes, as mint-invoice payment hashes, or as a note another payer has
-   already bought with `h`. A malformed `h` on the pay callback is
-   refused BEFORE an invoice is issued; a colliding one gets the same
-   oracle-free `already in use` a colliding mutation output gets. The reply
-   carries mintToHash: true when the invoice was bound, and the
-   payRequest and mint address advertise mintToHash: true.
+3. Swaps use a form-encoded POST, with one k1 per spend and one p per
+   output. Each p is a wallet-supplied bearer hash or cp1 key. The last
+   output receives the input value left over after preceding amounts.
+   A matching retry returns the saved certificates in output order.
 4. Melt OK means IN FLIGHT. The note burns only on confirmed payment,
    restores only on confirmed non-payment, and stays pending otherwise.
    A clean failure REPORT is not confirmation (hodl invoices).
-5. A melt invoice must equal the note total exactly, or state no amount
-   at all, in which case the mint sends exactly the note total, to the
-   msat (LUD-25: minWithdrawable = maxWithdrawable = the value). It must
+5. A fixed-amount melt invoice must be positive and between the note's
+   value rounded down to whole sats (minWithdrawable) and its full value
+   (maxWithdrawable), inclusive. The melt burns the whole note, and the
+   mint keeps any remainder. An amountless invoice receives the full value. It must
    not be one this mint issued, and must not repeat an earlier melt's
    payment hash.
    On a SHARED funding source the node's own payment history is the only
@@ -75,16 +71,13 @@ Client library to build against a mint: @lnurlcash/kit
    note, and treat the node's "payment already exists" refusal as a
    distinct restorable outcome - never confirm a melt against a payment
    this mint did not initiate.
-6. Fee algebra (LUD-25, when a fee is advertised): base_fee_msat comes
-   out of every split's CHANGE, never the requested amount; a merge of n
-   notes refunds (n-1) base fees; a change that cannot cover the fee or
-   would land at zero refuses with 'insufficient value'. The proportional
-   part applies at mint time only.
+6. Fees are withheld on minting only. The quote gives the exact note value
+   as lnurlcash.credit. Swaps conserve value and require at least 1000 msat
+   in the last output. The mint publishes fees on pay and withdraw responses.
 7. Reason strings are protocol surface: 'pending',
-   'Invalid or already spent k1.' (an unknown, burned or twice-named input),
-   'already in use' (an output that names a note already credited, on the
-   pay callback and the withdraw callback alike), 'Unknown note.',
-   'Note already spent.', 'missing p1', 'missing p2' (withdraw callback),
+   'unknown note' (a lookup or valid spend for an unused key),
+   'already in use' (a burned spend or an outstanding or burned output),
+   'pending' (a key reserved by a mint invoice or melt),
    'a mint quote must name its output with a LUD-12 comment carrying a cp1
    key or hex(sha256(secret))' (a missing or malformed comment on the pay
    callback), 'missing h' (an `h` there that is not 64 hex),
@@ -148,16 +141,13 @@ signStats(stats, privHex) -> string   the signature alone, hex r || s || recover
 
 ## Endpoints
 
-/.well-known/lnurlp/{user}  LUD-16 payRequest (mints); mint@ always, with the address fee as a third Mint fees value
+/.well-known/lnurlp/{user}  LUD-16 payRequest with lnurlcash mint details and fees
 /.well-known/lnurlw/{user}  LUD-25 mint address (experimental)
 /p/cb                       LUD-06 pay callback: ?amount=<msat>&comment=<hex(sha256(secret)) or cp1> (comment is mandatory)
-/verify/{payment_hash}      LUD-21 verify (mint invoices AND melt payments)
-/w                          LUD-03 informational GET by k1 (preimage, ck1 or cw1, verified in full) or p (a bearer h or a cp1, older h); every note carries its cs1 over LNURLcash:<domain>:<amount>:<hex(Q)> as c; a burned note is "already in use"
-/w/cb                       melt / rotate / split / merge; inputs preimages, ck1 or cw1, outputs p1/p2 as a bearer h or cp1 (or older h/h2); every output certified as cs1 over the domain and Q; a taken output is `already in use`
-                            melt:   ?k1=<spend>&pr=<bolt11>  (pr cannot combine with amount or several k1)
-                            rotate: ?k1=<spend>&p1=<new note>
-                            split:  ?k1=<spend>&amount=<msat>&p1=<note for amount>&p2=<change note>
-                            merge:  ?k1=<spend>&k1=<spend>...&p1=<new note>
+/verify/{token}             LUD-21 verification for mint invoices and melt payments
+/w                          GET by k1 or p. Outstanding notes carry a timestamped lnurlcash.c certificate. Pending and burned notes report zero.
+/w/cb                       GET melt: ?k1=<spend>&pr=<bolt11>
+                            POST swap: k1=<spend>&p=<note>&amount=<msat>&p=<change>; repeat k1 for additional inputs
 POST /names                 claim a name (NIP-98; the signer owns it); body {name, note?, cx1?, sig?}.
                             cx1 is a LUD-26 share (65 bytes, chaincode || P); sig is the share key's BIP-340
                             signature over sha256("LNURLcash:register:<domain>:<name>:<cx1>"). The owner may

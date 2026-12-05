@@ -1,12 +1,12 @@
 import {afterEach, describe, expect, it} from 'vitest'
 import {bytesToHex, randomBytes} from '@noble/hashes/utils.js'
-import {buildNoteUrl, fetchMintAddress, fetchPayRequest, hashK1, requestInvoice} from '@lnurlcash/kit'
+import {buildNoteUrl, fetchMintAddress, fetchPayRequest, hashK1, requestInvoice} from '@lnurlcash/kit-next'
 // The grader shares no code with the kit or with this mint, which is what
 // makes agreement between the three mean something.
 import {createReport, gradeBoundMint, gradeMint} from 'lnurlcash-conformance'
 import {decodeBolt11} from 'farrier-kit/bolt11'
 import {claimMintedNote} from '../src/claim.ts'
-import {mintFeeBand, startMint, type TestMint} from './helpers.ts'
+import {startMint, type TestMint} from './helpers.ts'
 import {expectNoUnexpectedFailures, failures} from './conformance-compat.ts'
 
 // Buying a note end to end, with three separate implementations in the
@@ -97,7 +97,7 @@ describe('buying a bound note, kit to mint to grader', () => {
     const claim = await claimMintedNote(withdrawLink, secret)
     expect(claim.state).toBe('minted')
     // Binding changes where the note lives, never what it is worth.
-    expect(claim.amountMsat).toBe(mintFeeBand(50_000, fee).minNetMsat)
+    expect(claim.amountMsat).toBe(48_750)
 
     const report = createReport()
     await gradeBoundMint(buildNoteUrl(withdrawLink, secret, claim.amountMsat!), report, {

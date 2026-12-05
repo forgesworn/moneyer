@@ -1,5 +1,6 @@
 import {sha256} from '@noble/hashes/sha2.js'
 import {schnorr} from '@noble/curves/secp256k1.js'
+import {addressProofDigest} from '@lnurlcash/kit-next'
 import {bytesToHex, hexToBytes, utf8ToBytes} from '@noble/hashes/utils.js'
 import {cx1PubkeyXOnly, decodeCx1, decodeLegacyCx1, deriveNotePubkey as deriveShareNotePubkey} from '@lnurlcash/kit'
 import {NOTE_PURPOSE_LIGHTNING_ADDRESS, NOTE_PURPOSE_WALLET, deriveNotePubkey as deriveLegacyNotePubkey} from './spend.ts'
@@ -100,14 +101,12 @@ export const shareOnFile = (value: string | null | undefined): Share | null => {
 
 export type ProofAction = 'register' | 'update' | 'unregister'
 
-// LUD-26's registration message. Register and update bind the cx1 being
-// put on file, lowercase, so a proof cannot be replayed with another chain
-// code or parity around the same x(P); unregister binds none.
+// The original registration message used by the NIP-98 address API.
 export const registrationMessage = (action: ProofAction, domain: string, username: string, cx1?: string | undefined): string =>
   `LNURLcash:${action}:${domain}:${username}${action === 'unregister' ? '' : `:${canonical(cx1 ?? '')}`}`
 
-// A BIP-340 signature by one of `keys` over sha256(message), for any of
-// this mint's domains (a proof for another mint never verifies here).
+// Check a BIP-340 address proof against this mint's domains. Standard
+// LUD-26 requests use the action-specific tagged digest.
 export const proofVerifies = (args: {
   action: ProofAction
   domains: string[]
@@ -115,11 +114,14 @@ export const proofVerifies = (args: {
   cx1?: string | undefined
   keys: Uint8Array[]
   sig: unknown
+  legacy?: boolean
 }): boolean => {
   if (typeof args.sig !== 'string' || !/^[0-9a-f]{128}$/i.test(args.sig.trim())) return false
   const signature = hexToBytes(args.sig.trim().toLowerCase())
   return args.domains.some(domain => {
-    const digest = sha256(utf8ToBytes(registrationMessage(args.action, domain, args.username, args.cx1)))
+    const digest = args.legacy
+      ? sha256(utf8ToBytes(registrationMessage(args.action, domain, args.username, args.cx1)))
+      : addressProofDigest(args.action, domain, args.username, args.cx1)
     return args.keys.some(key => {
       try {
         return schnorr.verify(signature, digest, key)

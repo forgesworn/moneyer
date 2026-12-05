@@ -5,7 +5,7 @@ import {
   buildNoteUrl,
   fetchNoteInfo,
   isPreimage
-} from '@lnurlcash/kit'
+} from '@lnurlcash/kit-next'
 
 /** Result of checking the wallet-chosen secret behind a bound mint quote. */
 export type MintClaim = {
@@ -28,6 +28,7 @@ export const claimMintedNote = async (withdrawLink: string, k1: string): Promise
   const blank = {k1: secret, amountMsat: null, callback: null}
   try {
     const info = await fetchNoteInfo(buildNoteUrl(withdrawLink, secret))
+    if (info.maxWithdrawable === 0) return {...blank, state: 'pending'}
     return {
       state: 'minted',
       k1: secret,

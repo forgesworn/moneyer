@@ -1,5 +1,6 @@
+import {verifyNoteSignatureForKey as verifyTimedCertificate} from '@lnurlcash/kit-next'
 import {bytesToHex, randomBytes} from '@noble/hashes/utils.js'
-import {applyMintFee, verifyNoteSignatureForKey, type MintFee} from '@lnurlcash/kit'
+import {verifyNoteSignatureForKey} from '@lnurlcash/kit'
 import type {MoneyerConfig} from '../src/config.ts'
 import {createFakeBackend, type FakeBackend} from '../src/backends/fake.ts'
 import {createMoneyer, type Moneyer, type MoneyerDeps} from '../src/server.ts'
@@ -50,20 +51,6 @@ export const startMint = async (
 
 export const freshK1 = (): string => bytesToHex(randomBytes(32))
 
-// Test-side prediction only. Production accepts the same range through
-// withinMintFeeBand; the shared kit deliberately does not expose UI ranges.
-export const mintFeeBand = (
-  grossMsat: number,
-  fee: MintFee
-): {minNetMsat: number; maxNetMsat: number} => {
-  const maxNetMsat = applyMintFee(grossMsat, fee)
-  const exactFee = grossMsat - maxNetMsat
-  return {
-    minNetMsat: Math.max(0, grossMsat - Math.ceil(exactFee / 1000) * 1000),
-    maxNetMsat
-  }
-}
-
 export const waitFor = async (predicate: () => boolean, timeoutMs = 2_000): Promise<void> => {
   const deadline = Date.now() + timeoutMs
   while (!predicate()) {
@@ -94,5 +81,8 @@ export const certifiesNote = (
   domain = TEST_DOMAIN
 ): boolean => {
   const spend = decodeSpend(k1)
-  return spend !== null && verifyNoteSignatureForKey(bytesToHex(spend.outputKey), domain, amountMsat, signature, mintPubkey)
+  if (!spend) return false
+  const q = bytesToHex(spend.outputKey)
+  return verifyTimedCertificate(q, domain, amountMsat, signature, mintPubkey) !== null ||
+    verifyNoteSignatureForKey(q, domain, amountMsat, signature, mintPubkey)
 }

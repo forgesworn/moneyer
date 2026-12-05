@@ -5,7 +5,7 @@ import {
   hashK1,
   signNoteOwnership,
   verifyNoteSignatureForKey
-} from '@lnurlcash/kit'
+} from '@lnurlcash/kit-next'
 import {schnorr, secp256k1} from '@noble/curves/secp256k1.js'
 import {sha256} from '@noble/hashes/sha2.js'
 import {bytesToHex, hexToBytes, randomBytes, utf8ToBytes} from '@noble/hashes/utils.js'
@@ -28,7 +28,7 @@ afterEach(async () => {
   active = null
 })
 
-type Body = Record<string, unknown>
+type Body = Record<string, unknown> & {c?: string[]; lnurlcash?: {c?: string; mintPubkey?: string}}
 
 const call = async (mint: TestMint, path: string, params: Array<[string, string]>): Promise<Body> => {
   const url = new URL(`${mint.moneyer.url}${path}`)
@@ -38,7 +38,11 @@ const call = async (mint: TestMint, path: string, params: Array<[string, string]
 const info = (mint: TestMint, params: Array<[string, string]>) => call(mint, '/w', params)
 const worth = async (mint: TestMint, k1: string): Promise<unknown> =>
   (await info(mint, [['k1', k1]])).maxWithdrawable
-const callback = (mint: TestMint, params: Array<[string, string]>) => call(mint, '/w/cb', params)
+const callback = async (mint: TestMint, params: Array<[string, string]>): Promise<Body> => {
+  if (params.some(([key]) => key === 'pr')) return call(mint, '/w/cb', params)
+  const response = await fetch(`${mint.moneyer.url}/w/cb`, {method: 'POST', body: new URLSearchParams(params)})
+  return await response.json() as Body
+}
 
 type NoteKey = {sk: Uint8Array; id: string; cp1: string; ck1: string}
 
@@ -119,7 +123,7 @@ describe('minting to a cp1 key', () => {
     const note = await info(mint, [['k1', key.ck1]])
     expect(note.maxWithdrawable).toBe(21_000)
     expect(note.k1).toBe(key.ck1)
-    expect(certifies(mint, key, 21_000, note.c)).toBe(true)
+    expect(certifies(mint, key, 21_000, note.lnurlcash?.c)).toBe(true)
   })
 
   it('refuses a comment that is neither a hash nor a cp1 key', async () => {
@@ -136,8 +140,8 @@ describe('looking a cp1 note up', () => {
     const byKey = await info(mint, [['p', key.cp1]])
     expect(byKey.maxWithdrawable).toBe(42_000)
     expect(byKey).not.toHaveProperty('k1')
-    expect(certifies(mint, key, 42_000, byKey.c)).toBe(true)
-    expect(verifyNoteSignatureForKey(key.id, TEST_DOMAIN, 42_000, byKey.c as string, mint.moneyer.signer.pubkey)).toBe(true)
+    expect(certifies(mint, key, 42_000, byKey.lnurlcash?.c)).toBe(true)
+    expect(verifyNoteSignatureForKey(key.id, TEST_DOMAIN, 42_000, byKey.lnurlcash?.c as string, mint.moneyer.signer.pubkey)).toBeGreaterThan(0)
   })
 
   it('not by its key as bare hex, which LUD-25 reads as a bearer note h', async () => {
@@ -145,7 +149,7 @@ describe('looking a cp1 note up', () => {
     const key = creditKey(mint, 42_000)
     // 64 hex where a cp1 goes is always an h: the bearer note locked to it,
     // which is a different note and not one this mint holds.
-    expect((await info(mint, [['p', key.id]])).reason).toBe('Unknown note.')
+    expect((await info(mint, [['p', key.id]])).reason).toBe('unknown note')
     expect((await info(mint, [['p', key.cp1], ['h', key.id]])).reason).toBe('p and h name different notes')
   })
 
@@ -158,11 +162,11 @@ describe('looking a cp1 note up', () => {
 
   it('answers unknown for a key that holds no note, and for a ck1 that does not decode', async () => {
     const mint = await start()
-    expect((await info(mint, [['k1', freshKey().ck1]])).reason).toBe('Unknown note.')
-    expect((await info(mint, [['p', freshKey().cp1]])).reason).toBe('Unknown note.')
+    expect((await info(mint, [['k1', freshKey().ck1]])).reason).toBe('unknown note')
+    expect((await info(mint, [['p', freshKey().cp1]])).reason).toBe('unknown note')
     const bad = freshKey().ck1
     expect((await info(mint, [['k1', bad.slice(0, -1) + (bad.endsWith('q') ? 'p' : 'q')]])).reason).toBe(
-      'Unknown note.'
+      'Invalid or already spent k1.'
     )
   })
 })
@@ -172,10 +176,10 @@ describe('spending with a ck1', () => {
     const mint = await start()
     const from = creditKey(mint, 30_000)
     const to = freshKey()
-    const reply = await callback(mint, [['k1', from.ck1], ['p1', to.cp1]])
+    const reply = await callback(mint, [['k1', from.ck1], ['p', to.cp1]])
     expect(reply.status).toBe('OK')
-    expect(certifies(mint, to, 30_000, reply.c)).toBe(true)
-    expect((await info(mint, [['k1', from.ck1]])).reason).toBe('already in use')
+    expect(certifies(mint, to, 30_000, reply.c?.[0])).toBe(true)
+    expect(await worth(mint, from.ck1)).toBe(0)
     expect((await info(mint, [['k1', to.ck1]])).maxWithdrawable).toBe(30_000)
   })
 
@@ -183,13 +187,13 @@ describe('spending with a ck1', () => {
     const mint = await start()
     const secret = creditSecret(mint, 20_000)
     const key = freshKey()
-    const toKey = await callback(mint, [['k1', secret], ['p1', key.cp1]])
-    expect(certifies(mint, key, 20_000, toKey.c)).toBe(true)
+    const toKey = await callback(mint, [['k1', secret], ['p', key.cp1]])
+    expect(certifies(mint, key, 20_000, toKey.c?.[0])).toBe(true)
 
     const next = freshK1()
-    const toHash = await callback(mint, [['k1', key.ck1], ['p1', hashK1(next)]])
+    const toHash = await callback(mint, [['k1', key.ck1], ['p', hashK1(next)]])
     expect(toHash.status).toBe('OK')
-    expect(certifiesNote(next, 20_000, toHash.c as string, mint.moneyer.signer.pubkey)).toBe(true)
+    expect(certifiesNote(next, 20_000, toHash.c![0]!, mint.moneyer.signer.pubkey)).toBe(true)
     expect(await worth(mint, next)).toBe(20_000)
   })
 
@@ -197,7 +201,7 @@ describe('spending with a ck1', () => {
     const mint = await start()
     const from = creditSecret(mint, 20_000)
     const occupied = creditKey(mint, 5_000)
-    const reply = await callback(mint, [['k1', from], ['p1', occupied.cp1]])
+    const reply = await callback(mint, [['k1', from], ['p', occupied.cp1]])
     expect(reply).toEqual({status: 'ERROR', reason: 'already in use'})
     expect(await worth(mint, from)).toBe(20_000)
   })
@@ -210,12 +214,12 @@ describe('spending with a ck1', () => {
     const reply = await callback(mint, [
       ['k1', from.ck1],
       ['amount', '20000'],
-      ['p1', key.cp1],
-      ['p2', hashK1(change)]
+      ['p', key.cp1],
+      ['p', hashK1(change)]
     ])
     expect(reply.status).toBe('OK')
-    expect(certifies(mint, key, 20_000, reply.c)).toBe(true)
-    expect(certifiesNote(change, 30_000, reply.c2 as string, mint.moneyer.signer.pubkey)).toBe(true)
+    expect(certifies(mint, key, 20_000, reply.c?.[0])).toBe(true)
+    expect(certifiesNote(change, 30_000, reply.c![1]!, mint.moneyer.signer.pubkey)).toBe(true)
     expect(await worth(mint, change)).toBe(30_000)
   })
 
@@ -224,17 +228,17 @@ describe('spending with a ck1', () => {
     const secret = creditSecret(mint, 11_000)
     const from = creditKey(mint, 22_000)
     const to = freshKey()
-    const reply = await callback(mint, [['k1', secret], ['k1', from.ck1], ['p1', to.cp1]])
+    const reply = await callback(mint, [['k1', secret], ['k1', from.ck1], ['p', to.cp1]])
     expect(reply.status).toBe('OK')
-    expect(certifies(mint, to, 33_000, reply.c)).toBe(true)
+    expect(certifies(mint, to, 33_000, reply.c?.[0])).toBe(true)
   })
 
   it('answers a retried rotate as a replay, with the same certificate', async () => {
     const mint = await start()
     const from = creditKey(mint, 30_000)
     const to = freshKey()
-    const first = await callback(mint, [['k1', from.ck1], ['p1', to.cp1]])
-    const again = await callback(mint, [['k1', from.ck1], ['p1', to.cp1]])
+    const first = await callback(mint, [['k1', from.ck1], ['p', to.cp1]])
+    const again = await callback(mint, [['k1', from.ck1], ['p', to.cp1]])
     expect(again).toEqual(first)
   })
 
@@ -244,24 +248,24 @@ describe('spending with a ck1', () => {
     const pr = fakeBolt11({amountMsat: 21_000, paymentHashHex: freshK1()})
     expect((await callback(mint, [['k1', key.ck1], ['pr', pr]])).status).toBe('OK')
     // reserved while the payment is in flight, burned once it lands
-    expect((await info(mint, [['k1', key.ck1]])).reason).toMatch(/^pending$|^already in use$/)
+    expect(await worth(mint, key.ck1)).toBe(0)
   })
 
   it('refuses a ck1 whose key holds no note, burning nothing', async () => {
     const mint = await start()
     const live = creditKey(mint, 10_000)
-    const reply = await callback(mint, [['k1', live.ck1], ['k1', freshKey().ck1], ['p1', freshKey().cp1]])
-    expect(reply.reason).toBe('Invalid or already spent k1.')
+    const reply = await callback(mint, [['k1', live.ck1], ['k1', freshKey().ck1], ['p', freshKey().cp1]])
+    expect(reply.reason).toBe('unknown note')
     expect((await info(mint, [['k1', live.ck1]])).maxWithdrawable).toBe(10_000)
   })
 
-  it('refuses p1 and p2 that name one note in two spellings', async () => {
+  it('refuses two outputs that name one note in two spellings', async () => {
     const mint = await start()
     const from = creditKey(mint, 50_000)
     const secret = freshK1()
     const asCp1 = encodeCp1(hexToBytes(noteIdOf(secret)))
-    const reply = await callback(mint, [['k1', from.ck1], ['amount', '1000'], ['p1', asCp1], ['p2', hashK1(secret)]])
-    expect(reply.reason).toBe('p1 and p2 must differ.')
+    const reply = await callback(mint, [['k1', from.ck1], ['amount', '1000'], ['p', asCp1], ['p', hashK1(secret)]])
+    expect(reply.reason).toBe('Duplicate output.')
   })
 })
 
@@ -279,11 +283,11 @@ describe('a note held under an older ck1 shape', () => {
       expect(await worth(mint, old)).toBe(40_000)
 
       const to = freshKey()
-      const reply = await callback(mint, [['k1', old], ['p1', to.cp1]])
+      const reply = await callback(mint, [['k1', old], ['p', to.cp1]])
       expect(reply.status).toBe('OK')
-      expect(certifies(mint, to, 40_000, reply.c)).toBe(true)
+      expect(certifies(mint, to, 40_000, reply.c?.[0])).toBe(true)
       // the rotate burned the note itself, whichever spelling named it
-      expect((await info(mint, [['k1', key.ck1]])).reason).toBe('already in use')
+      expect(await worth(mint, key.ck1)).toBe(0)
     })
 
     it(`melts a ${how} ck1`, async () => {
@@ -305,7 +309,7 @@ describe('a note held under an older ck1 shape', () => {
         ...schnorr.sign(OWNERSHIP_MESSAGE, attacker.sk, new Uint8Array(32))
       ])
     )
-    expect((await callback(mint, [['k1', forged], ['p1', freshKey().cp1]])).status).toBe('ERROR')
+    expect((await callback(mint, [['k1', forged], ['p', freshKey().cp1]])).status).toBe('ERROR')
     expect(await worth(mint, victim.ck1)).toBe(30_000)
   })
 })
@@ -325,8 +329,8 @@ describe('a note named twice', () => {
       const other = spell(key)
       // every spelling really does identify the note on its own
       expect((await info(mint, [['k1', other]])).maxWithdrawable).toBe(25_000)
-      const reply = await callback(mint, [['k1', key.ck1], ['k1', other], ['p1', freshKey().cp1]])
-      expect(reply.reason).toBe('Invalid or already spent k1.')
+      const reply = await callback(mint, [['k1', key.ck1], ['k1', other], ['p', freshKey().cp1]])
+      expect(reply.reason).toBe('Duplicate input.')
       expect((await info(mint, [['k1', key.ck1]])).maxWithdrawable).toBe(25_000)
     })
   }

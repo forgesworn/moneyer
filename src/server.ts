@@ -1,7 +1,8 @@
 import {createServer, type IncomingMessage, type ServerResponse} from 'node:http'
 import {bytesToHex, hexToBytes, randomBytes} from '@noble/hashes/utils.js'
 import {finalizeEvent} from 'nostr-tools/pure'
-import {applyMintFee, encodeCs1WithAmount, grossUpForMintFee, hashK1} from '@lnurlcash/kit'
+import {encodeCs1WithAmount, hashK1} from '@lnurlcash/kit'
+import {applyMintFee, grossUpForMintFee} from '@lnurlcash/kit-next'
 import {tryDecodeBolt11} from 'farrier-kit/bolt11'
 import type {MoneyerConfig} from './config.ts'
 import {
@@ -11,7 +12,9 @@ import {
   NoteStore,
   NoteUnavailableError,
   OutputCollisionError,
+  noteSwapFingerprint,
   swapFingerprint,
+  type MintInvoiceRow,
   type NoteRow
 } from './store.ts'
 import {createNoteSigner, type NoteSigner} from './signing.ts'
@@ -22,7 +25,7 @@ import {createFakeBackend} from './backends/fake.ts'
 import {createClnBackend} from './backends/cln.ts'
 import {createLndBackend} from './backends/lnd.ts'
 import {PaymentPendingError, type LightningBackend, type NodeInfo} from './backends/types.ts'
-import {reconcilePendingMelts, runMelt, type MeltOutcome} from './melt.ts'
+import {minimumMeltMsat, reconcilePendingMelts, runMelt, type MeltOutcome} from './melt.ts'
 import {landingPage} from './landing.ts'
 import {packageVersion} from './version.ts'
 import {addressName, createZapBridge, poolTransport, type NostrTransport, type ZapBridge} from './zap.ts'
@@ -30,6 +33,7 @@ import {STATS_D_TAG, STATS_KIND, buildStats, statsSnapshotContent, type MintStat
 import {ANNOUNCE_D_TAG, ANNOUNCE_KIND, announcementContent} from './announce.ts'
 import {isRefusal, registerName, validateNip98} from './names.ts'
 import {registerAddress, unregisterAddress, updateAddress, type AddressContext, type FeeInvoice} from './addresses.ts'
+import {decodeShare} from './shares.ts'
 import {CONFIG_TOKEN, loadWebAssets, type WebAssets} from './web-assets.ts'
 
 const HEX32 = /^[0-9a-f]{64}$/
@@ -178,14 +182,8 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
   // LUD-25 offline verification: a cs1 over the domain, hex(Q) and the
   // amount, for every note, bearer notes included. The domain is the host
   // the note was asked about on, which is the host its URL names.
-  const certify = (q: string, amountMsat: number, domain: string): string =>
-    encodeCs1WithAmount(amountMsat, hexToBytes(signer.sign(q, domain, amountMsat)))
-  // LUD-25 names the certificate `c` (and `c2` for split change). The
-  // `sig`/`sig2` that went out alongside them from 0.17.0 to 0.20.1 are
-  // gone: the draft never named them, and every wallet reads `c`.
-  const certified = (domain: string, field: 'c' | 'c2', q: string, amountMsat: number): Record<string, string> => ({
-    [field]: certify(q, amountMsat, domain)
-  })
+  const certify = (q: string, amountMsat: number, domain: string, at = Date.now()): string =>
+    signer.certify(q, domain, amountMsat, Math.floor(at / 1000))
 
   // Every host this mint answers on. A spend's signature is bound to one
   // domain, and a note travels as a URL naming one host, so a signature
@@ -219,16 +217,7 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
 
   const mintFeeMsat = (grossMsat: number): number => {
     if (!config.mintFee) return 0
-    const exact = grossMsat - applyMintFee(grossMsat, config.mintFee)
-    // Both readings sit inside @lnurlcash/kit's mintFeeBand, so a wallet
-    // is not misled either way - it is told the range up front.
-    //
-    // Absent means ON, the same as DEFAULTS and MONEYER_ROUND_FEE_TO_SAT:
-    // only an explicit false opts out. Reading it as `=== true` made the
-    // library default differ from the binary's, so a mint built by calling
-    // createMoneyer kept fractions of a sat that the same mint started from
-    // the CLI would have rounded.
-    return config.roundFeeToSat !== false ? Math.ceil(exact / 1000) * 1000 : exact
+    return grossMsat - applyMintFee(grossMsat, config.mintFee)
   }
 
   // Every quote and every credit goes through here, so the fee posture
@@ -238,14 +227,12 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
 
   // What the mint advertises as its minimum must survive its own fee: a
   // payRequest whose minSendable nets below the dust floor invites a
-  // payment it would then refuse. grossUpForMintFee inverts the exact
-  // formula; with the fee rounded up to the sat the net can land just
-  // under the floor, so walk up until it clears. At most a sat of steps.
-  const effectiveMinSendableMsat = (() => {
-    let min = Math.max(config.minSendableMsat, config.mintFee ? grossUpForMintFee(config.minMintMsat, config.mintFee) : 0)
-    while (config.mintFee && netAfterMintFee(min) < config.minMintMsat) min += 1
-    return min
-  })()
+  // payment it would then refuse.
+  const minMintMsat = Math.max(1000, config.minMintMsat)
+  const effectiveMinSendableMsat = Math.max(
+    config.minSendableMsat,
+    config.mintFee ? grossUpForMintFee(minMintMsat, config.mintFee) : minMintMsat
+  )
 
   // The routing-fee budget for a melt. LUD-25 has the mint fee cover the
   // eventual payout's routing cost, so the budget follows what this mint
@@ -255,20 +242,13 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
   // lnd timed out without a single attempt. The 5000 msat floor stays, so a
   // tiny note cannot cost the mint more than five sats to route.
   const meltFeeLimitMsat = (amountMsat: number): number =>
-    Math.max(Math.round(amountMsat * 0.01), 5_000, mintFeeMsat(amountMsat))
+    Math.max(Math.round(amountMsat * 0.01), 5_000, Math.floor(amountMsat * (config.mintFee?.feePpm ?? 0) / 1_000_000))
 
-  const mintFeeLine = config.mintFee ? `Mint fees: ${config.mintFee.baseFeeMsat},${config.mintFee.feePpm}` : null
-  // LUD-26's address fee is what registering a name costs, so it is the
-  // name price, and it is advertised only where a wallet looks before it
-  // registers: mint@'s payRequest, as a third value of the same token. A
-  // name's own payRequest carries the two-value line, mint@'s mint fees.
-  const addressFeeMsat = config.zap && config.namePriceMsat ? config.namePriceMsat : 0
-  const mintFeeLineWithAddressFee = addressFeeMsat
-    ? `Mint fees: ${config.mintFee?.baseFeeMsat ?? 0},${config.mintFee?.feePpm ?? 0},${addressFeeMsat}`
-    : mintFeeLine
+  const fees = {base_msat: config.mintFee?.baseFeeMsat ?? 0, ppm: config.mintFee?.feePpm ?? 0}
+  const mintFields = {mintPubkey: signer.pubkey, fees}
   // The same fee for a person: "Mint fees: 5000,1000" is for wallets that
   // parse LUD-25, and reads as nonsense to anyone who does not.
-  const feeInWords = config.mintFee ? describeFee(config.mintFee, config.roundFeeToSat !== false) : null
+  const feeInWords = config.mintFee ? describeFee(config.mintFee, false) : null
   const nostr = config.zap ? (deps.nostr ?? poolTransport()) : null
   const zap: ZapBridge | null =
     config.zap && nostr
@@ -280,8 +260,8 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
           netAfterMintFee,
           minSendableMsat: effectiveMinSendableMsat,
           maxSendableMsat: config.maxSendableMsat,
-          minMintMsat: config.minMintMsat,
-          mintFeeLine,
+          minMintMsat,
+          mintFields,
           feeInWords,
           verify: config.verify,
           certify,
@@ -302,7 +282,7 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
   // LUD-26's address fee invoice. Payable for an hour, as the reference
   // mint's is: the name is held for exactly as long as it can be paid, and
   // a name held is taken from everyone else, so not for a node's default
-  // day. Its preimage redeems nothing; only its payment hash is kept.
+  // day. Keep a known invoice preimage to prove an internal melt.
   const issueFeeInvoice = async (feeMsat: number, name: string, host: string): Promise<FeeInvoice> => {
     const preimage = bytesToHex(randomBytes(32))
     const {pr} = await backend.createInvoice({
@@ -316,7 +296,12 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
     if (backend.acceptsInvoicePreimage && decoded.paymentHashHex !== hashK1(preimage)) {
       throw new Error('the funding source ignored the preimage it was given')
     }
-    return {pr, paymentHash: decoded.paymentHashHex, expiresAt: (decoded.timestamp + decoded.expirySeconds) * 1000}
+    return {
+      pr,
+      paymentHash: decoded.paymentHashHex,
+      expiresAt: (decoded.timestamp + decoded.expirySeconds) * 1000,
+      ...(decoded.paymentHashHex === hashK1(preimage) ? {preimageHex: preimage} : {})
+    }
   }
 
   // A note whose Q we do not know yet may be a settled mint invoice whose
@@ -335,9 +320,12 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
     const invoice =
       store.mintInvoiceByOutputId(q) ??
       (legacy ? (store.mintInvoiceByOutputId(legacy) ?? store.mintInvoiceByHash(legacy)) : null)
-    if (invoice && !invoice.settled && (await backend.isInvoiceSettled(invoice.paymentHash))) {
-      store.settleMintInvoice(invoice.paymentHash)
-      return store.noteByQ(q)
+    if (invoice && !invoice.settled) {
+      if (await backend.isInvoiceSettled(invoice.paymentHash)) {
+        store.settleMintInvoice(invoice.paymentHash)
+        return store.noteByQ(q)
+      }
+      return {id: invoice.outputId ?? invoice.paymentHash, amountMsat: 0, state: 'pending', createdAt: invoice.createdAt}
     }
     return null
   }
@@ -355,15 +343,15 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
     if (!spend) return {reason: INVALID_K1, specific: false}
     const q = bytesToHex(spend.outputKey)
     const note = await resolveNote(q)
-    if (!note) return {reason: INVALID_K1, specific: false}
     const verdict = await verifySpend(spend, {
       outputKey: spend.outputKey,
       domains,
       now: Math.floor(Date.now() / 1000),
-      lockedAt: Math.floor(note.createdAt / 1000),
+      lockedAt: note && note.amountMsat > 0 ? Math.floor(note.createdAt / 1000) : 0,
       ...(scriptVerifier ? {scriptVerifier} : {})
     })
     if (!verdict.ok) return verdict.specific ? {reason: verdict.reason, specific: true} : {reason: INVALID_K1, specific: false}
+    if (!note) return {reason: 'unknown note', specific: false}
     return {q, note}
   }
 
@@ -564,7 +552,8 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
       res.writeHead(status, {
         'content-type': 'application/json',
         'access-control-allow-origin': '*',
-        'x-content-type-options': 'nosniff'
+        'x-content-type-options': 'nosniff',
+        'cache-control': 'no-store'
       })
       res.end(JSON.stringify(body))
     }
@@ -582,6 +571,13 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
       }
       send({status: 'ERROR', reason}, status)
     }
+    const verifyUrl = (paymentHash: string): string =>
+      `${origin}/verify/${store.verificationTokenFor(paymentHash) ?? paymentHash}`
+    const meltReply = (pr: string, paymentHash: string) => ({
+      status: 'OK',
+      pr,
+      verify: verifyUrl(paymentHash)
+    })
 
     // `mint` always names the mint's own payRequest, whatever the mint is
     // called: LUD-26 has a wallet find the withdrawLink and the address fee
@@ -755,10 +751,11 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
       return 'reason' in result ? fail(result.reason) : send(result)
     }
 
-    // Every LNURL endpoint below is a GET. The method matters: /w/cb
-    // mutates on whatever arrives, and an OPTIONS preflight or a stray
-    // retry carrying the same query string must never burn a note.
-    if (req.method !== 'GET') return fail('Not found.', 404)
+    const post = req.method === 'POST'
+    const transferPath = /^\/z\/cb\/[^/]+(?:\/[^/]+)?$/.test(requestUrl.pathname)
+    if (req.method !== 'GET' && !(post && (requestUrl.pathname === '/w/cb' || transferPath))) {
+      return fail('Not found.', 404)
+    }
 
     // ---- NIP-05 ----
     // The same table, so a registered name resolves both as a lightning
@@ -827,6 +824,13 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
 
     // ---- Zap-to-note: a name that pays out as a note over Nostr ----
     const lnurlpMatch = requestUrl.pathname.match(/^\/\.well-known\/lnurlp\/(.+)$/)
+    if (lnurlpMatch?.[1] === 'mint' && q.has('cx1')) {
+      const share = decodeShare(q.get('cx1'))
+      if (!share) return fail('unknown cx1')
+      const username = store.usernameForShare(share.cx1)
+      if (username) return send({status: 'OK', username})
+      return fail(store.keyAccepted(share.cx1) ? 'cx1 already used' : 'unknown cx1')
+    }
     if (lnurlpMatch && zap && !knownUser(lnurlpMatch[1]!)) {
       const wanted = addressName(lnurlpMatch[1]!)
       if (zap.isZapName(wanted)) return send(zap.payRequest(wanted))
@@ -843,11 +847,18 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
     const zapCbMatch = requestUrl.pathname.match(/^\/z\/cb\/([^/]+)(?:\/([^/]+))?$/)
     if (zapCbMatch) {
       if (!zap || !zap.isZapName(zapCbMatch[1]!)) return fail('unknown user')
-      const k1 = q.get('k1')
+      if (!post && q.has('k1')) return fail('k1 is only accepted in an internal transfer POST.')
+      const body = post ? await readBody(req) : null
+      if (post && body === null) return fail('Request body too large.')
+      const form = post ? new URLSearchParams(body!) : q
+      const k1 = form.get('k1')
+      if (post && (q.size > 0 || !k1 || form.getAll('k1').length !== 1 || form.getAll('amount').length !== 1 || form.size !== 2)) {
+        return fail('An internal transfer requires one k1 and one amount.')
+      }
       // An internal transfer moves a note; it grows no liability, so a
       // sunsetting mint takes it as it takes a rotate.
       if (config.sunset && !k1) return fail('This mint is sunsetting - minting is disabled.')
-      const result = await zap.callback(zapCbMatch[1]!, Number(q.get('amount')), q.get('nostr'), k1)
+      const result = await zap.callback(zapCbMatch[1]!, Number(form.get('amount')), form.get('nostr'), k1)
       if ('reason' in result) return fail(result.reason)
       return send('pr' in result ? {...result, disposable: false} : result)
     }
@@ -859,20 +870,13 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
         ['text/plain', `Mint an LNURLcash bearer note at ${config.username}@${host}${feeInWords ? ` (${feeInWords})` : ''}`],
         ['text/identifier', `${lnurlpMatch[1]}@${host}`]
       ]
-      if (mintFeeLineWithAddressFee) metadata.push(['text/plain', mintFeeLineWithAddressFee])
       return send({
         tag: 'payRequest',
         callback: `${origin}/p/cb`,
         minSendable: effectiveMinSendableMsat,
         maxSendable: config.maxSendableMsat,
         metadata: JSON.stringify(metadata),
-        // The plain URL, as lnurl-mint emits and the LUD-25 diagram shows.
-        // LUD-17's lnurlw:// is the scheme a wallet puts on a QR, not a
-        // field in a JSON body; every other URL here is directly fetchable.
-        withdrawLink: `${origin}/w`,
-        // Receipt-aware wallets need the note-signing key before they pay,
-        // so they can authenticate the later LUD-21 mint receipt.
-        ...(signer ? {mintPubkey: signer.pubkey} : {}),
+        lnurlcash: {...mintFields, withdrawLink: `${origin}/w`},
         // This mint takes `h` on the callback below, so a wallet can name
         // the note it is buying. Advertised here as well as on the
         // discovery document because a wallet handed nothing but a
@@ -898,14 +902,15 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
 
     // ---- LUD-06 pay callback: issue a mint invoice ----
     if (requestUrl.pathname === '/p/cb') {
+      if (q.has('k1')) return fail('k1 is only accepted in an internal transfer POST.')
       if (config.sunset) return fail('This mint is sunsetting - minting is disabled.')
       const amount = Number(q.get('amount'))
       if (!Number.isSafeInteger(amount) || amount <= 0) return fail('Invalid amount.')
+      const net = netAfterMintFee(amount)
+      if (net < 1000) return fail('insufficient value')
       if (amount < effectiveMinSendableMsat || amount > config.maxSendableMsat) {
         return fail('Amount out of range.')
       }
-      const net = netAfterMintFee(amount)
-      if (net < config.minMintMsat) return fail('Amount too small to mint a note.')
 
       // ---- naming the note being bought ----
       //
@@ -956,7 +961,29 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
         return fail('comment and h name different outputs')
       }
       const outputId = commentRef.q
-      if (store.outputIdInUse(outputId)) return fail(IN_USE)
+      if (store.reservedMintOutput(outputId)) return fail('The output belongs to a registered share.')
+      const mintReply = (invoice: MintInvoiceRow) => ({
+        pr: invoice.pr,
+        disposable: false,
+        mintToHash: true,
+        lnurlcash: {credit: invoice.netMsat},
+        ...(config.verify ? {
+          mint: {h: echoedName(commentRef.q, invoice.outputNamed ?? commentRef.named), amount: invoice.netMsat},
+          verify: verifyUrl(invoice.paymentHash)
+        } : {})
+      })
+      const replayQuote = async (): Promise<MintInvoiceRow | null> => {
+        const existing = store.mintInvoiceByOutputId(outputId)
+        if (!existing || existing.settled || existing.grossMsat !== amount) return null
+        const decoded = tryDecodeBolt11(existing.pr)
+        if (!decoded || Date.now() >= (decoded.timestamp + decoded.expirySeconds) * 1000) return null
+        return (await resolveNote(outputId))?.state === 'pending' ? existing : null
+      }
+      if (store.outputIdInUse(outputId)) {
+        const existing = await replayQuote()
+        if (existing) return send(mintReply(existing))
+        return fail((await resolveNote(outputId))?.state === 'pending' ? 'pending' : IN_USE)
+      }
 
       // The preimage is payment proof only; comment names the future note.
       //
@@ -1045,43 +1072,32 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
         }
       }
       try {
-        store.recordMintInvoice(paymentHash, pr, amount, net, outputId, commentRef.named)
+        store.recordMintInvoice(paymentHash, pr, amount, net, outputId, commentRef.named, true)
       } catch (err) {
         // The read above already refused the collisions it could see; this
         // closes the race where another request claimed the id in between.
         // The invoice exists at the funding source but has been shown to
         // nobody, so nothing can be paid against it.
-        if (err instanceof OutputCollisionError) return fail(IN_USE)
+        if (err instanceof OutputCollisionError) {
+          const existing = await replayQuote()
+          if (existing) return send(mintReply(existing))
+          return fail((await resolveNote(outputId))?.state === 'pending' ? 'pending' : IN_USE)
+        }
         throw err
       }
-      return send({
-        pr,
-        disposable: false,
-        // Confirmation that this invoice really is bound to the id the
-        // wallet named. A mint that ignored an unknown parameter would
-        // answer without it, and a wallet can tell the two apart before
-        // paying rather than by looking for a note afterwards.
-        mintToHash: true,
-        // Optional bound-receipt commitment: the exact output and net note
-        // value this invoice will mint. It is only offered when /verify can
-        // later authenticate settlement with this mint's signing key.
-        ...(config.verify && signer
-          ? {mint: {h: echoedName(commentRef.q, commentRef.named), amount: net}}
-          : {}),
-        // Every current-draft mint quote is comment-bound, so the LUD-21
-        // preimage is ordinary settlement proof and safe to disclose after
-        // settlement.
-        ...(config.verify ? {verify: `${origin}/verify/${paymentHash}`} : {})
-      })
+      return send(mintReply(store.mintInvoiceByHash(paymentHash)!))
     }
 
     // ---- LUD-21 verify: mint invoices and melt payments ----
     const verifyMatch = requestUrl.pathname.match(/^\/verify\/([0-9a-fA-F]{64})$/)
     if (verifyMatch) {
-      if (!config.verify) return fail('Not found.', 404)
-      const paymentHash = verifyMatch[1]!.toLowerCase()
+      const token = verifyMatch[1]!.toLowerCase()
+      const opaqueHash = store.verifiedPaymentHash(token)
+      if (!opaqueHash && store.verificationTokenFor(token)) return fail('Not found')
+      const paymentHash = opaqueHash ?? token
       const invoice = store.mintInvoiceByHash(paymentHash)
       if (invoice) {
+        if (!config.verify) return fail('Not found')
         // The other half of the rule above, and the half that matters: not
         // advertising the URL does not stop anyone building it. Refused for
         // an unnamed invoice quoted since this mint adopted the rule, and
@@ -1120,7 +1136,9 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
                   mint: {
                     h: echoedName(q, named),
                     amount: currentInvoice.netMsat,
-                    ...(settled ? {sig: certify(q, currentInvoice.netMsat, certDomain)} : {})
+                    ...(settled ? {sig: opaqueHash
+                      ? certify(q, currentInvoice.netMsat, certDomain, store.noteByQ(q)?.createdAt ?? invoice.createdAt)
+                      : encodeCs1WithAmount(currentInvoice.netMsat, hexToBytes(signer.sign(q, certDomain, currentInvoice.netMsat)))} : {})
                   }
                 }
               })()
@@ -1129,184 +1147,128 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
       }
       const melt = store.meltByHash(paymentHash)
       if (melt) {
+        if (melt.outcome === 'restored') return fail('Not found')
         const settled = melt.outcome === 'paid'
-        const preimageHex = settled ? await backend.paymentPreimage(paymentHash) : null
+        const preimageHex = settled ? store.addressFeePreimage(paymentHash) ?? await backend.paymentPreimage(paymentHash) : null
         return send({status: 'OK', settled, preimage: preimageHex, pr: melt.pr})
       }
       // A zap invoice's preimage is a throwaway the payer already holds,
       // so serving it is LUD-21 as written and leaks nothing: the note's
       // secret is a different value, sealed to the recipient.
       const zapInvoice = store.zapInvoiceByHash(paymentHash)
-      if (zapInvoice) {
+      if (zapInvoice && config.verify) {
         const settled = zapInvoice.settled || (await backend.isInvoiceSettled(paymentHash))
         const preimageHex = settled ? await backend.invoicePreimage(paymentHash) : null
         return send({status: 'OK', settled, preimage: preimageHex, pr: zapInvoice.pr})
       }
-      return fail('Unknown payment hash.')
+      return fail('Not found')
     }
 
     // ---- LUD-03 informational GET ----
     if (requestUrl.pathname === '/w') {
-      const hasK1 = q.has('k1')
       const k1 = q.get('k1')?.trim()
       const lookup = renamedRef(q, 'p', 'h')
       if (lookup.conflict) return fail('p and h name different notes')
-      if (hasK1 === lookup.present) return fail('Unknown note.')
-      // With a k1, the spend is verified against its note in full, as
-      // LUD-25 requires: a wallet checking a note it was handed learns
-      // whether that spend really opens it, and a script path's own reason
-      // (a timelock not yet due) is passed on. `p` (or `h`) is accepted in
-      // place of k1, never alongside it, so a wallet can check a note
-      // without sending its spend: a cp1, or a bearer note's h.
+      if (q.has('k1') === lookup.present) return fail('Specify either k1 or p.')
       let noteQ: string
-      let note: NoteRow
-      if (hasK1) {
+      let note: NoteRow | null
+      if (q.has('k1')) {
         const opened = k1 ? await openNote(k1, spendDomains) : null
-        if (!opened || 'reason' in opened) return fail(opened?.specific ? opened.reason : 'Unknown note.')
+        if (!opened || 'reason' in opened) return fail(opened?.reason ?? 'unknown note')
         noteQ = opened.q
         note = opened.note
       } else {
-        if (!lookup.ref) return fail('Unknown note.')
-        const found = await resolveNote(lookup.ref.q)
-        if (!found) return fail('Unknown note.')
+        if (!lookup.ref) return fail('Invalid note commitment.')
         noteQ = lookup.ref.q
-        note = found
+        note = await resolveNote(noteQ)
+        if (!note) return fail('unknown note')
       }
-      // Hash lookups protect the secret, not the note's spent state.
-      // Retained burned rows let a wallet reconcile without revealing k1.
-      // LUD-25 fixes the answer for a burned note, here as at the callback:
-      // a recovery scan counts exactly "already in use" as a used index.
-      if (note.state === 'burned') return fail(IN_USE)
-      // A note reserved by an in-flight melt is not withdrawable, and must
-      // not be advertised as though it were. LUD-25 makes this GET the way
-      // anyone checks what a note is worth, so answering "live, worth all
-      // of it" about a note halfway out of the door is the exact lie a
-      // sell-during-melt needs: the seller starts a melt, shows the buyer a
-      // healthy GET, takes payment out of band, and the melt settles. Same
-      // reason the mutating callback already gives, and the same one dni's
-      // lnurl-mint gives here.
-      if (note.state === 'pending') return fail('pending')
-      // LUD-25: minWithdrawable and maxWithdrawable are both the note's
-      // value, and a melt for any other amount is refused (see the callback).
+      const value = note.state === 'outstanding' ? note.amountMsat : 0
       return send({
         tag: 'withdrawRequest',
         callback: `${origin}/w/cb`,
-        // Echoed verbatim, so a wallet can copy it into a note URL or the
-        // callback. A lookup by p deliberately does not echo or invent one:
-        // the wallet already has its spend.
-        ...(hasK1 && k1 ? {k1} : {}),
-        minWithdrawable: note.amountMsat,
-        maxWithdrawable: note.amountMsat,
+        ...(k1 ? {k1} : {}),
+        minWithdrawable: minimumMeltMsat(value),
+        maxWithdrawable: value,
         defaultDescription: config.description,
-        // The way home. A payRequest advertises `withdrawLink`; this is the
-        // other direction, so a holder who has nothing but a note can still
-        // find the document that publishes this mint's terms and its retired
-        // signing keys. Without it a wallet that only ever received notes
-        // cannot tell an announced key rotation from a substituted key.
-        payLink: `${origin}/.well-known/lnurlp/${config.username}`,
-        // Where else this same note can be redeemed. A holder with nothing
-        // but a note learns from the note itself that the other door
-        // exists.
         ...(mirrors.length ? {mirrors} : {}),
-        ...(signer ? {mintPubkey: signer.pubkey} : {}),
-        // Every note gets its certificate here, so a wallet need not rotate
-        // just to obtain one, and a recovery scan probing ?p= gets one free.
-        // A certificate is no spend authorisation, so p needs no proof.
-        ...certified(certDomain, 'c', noteQ, note.amountMsat)
+        payLink: `${origin}/.well-known/lnurlp/mint`,
+        lnurlcash: {
+          ...mintFields,
+          ...(value > 0 ? {c: certify(noteQ, value, certDomain)} : {})
+        }
       })
     }
 
-    // ---- the mutating callback: melt / rotate / split / merge ----
+    // ---- the mutating callback: GET melt or POST swap ----
     if (requestUrl.pathname === '/w/cb') {
-      const k1s = q.getAll('k1').map(value => value.trim())
-      const pr = q.get('pr')
-      const amountRaw = q.get('amount')
-      // One ref per output from here on, so the replay match below treats
-      // `p1=X` and `h=X` as the same request.
-      const out1 = renamedRef(q, 'p1', 'h')
-      const out2 = renamedRef(q, 'p2', 'h2')
-      const o1 = out1.ref
-      const o2 = out2.ref
-
+      const body = post ? await readBody(req) : null
+      if (post && body === null) return fail('Request body too large.')
+      const form = post ? new URLSearchParams(body!) : q
+      const k1s = form.getAll('k1').map(value => value.trim())
+      const pr = post ? null : form.get('pr')?.trim()
+      if ((post && (q.size > 0 || form.has('pr'))) || (!post && !pr)) {
+        return fail('Send a swap by POST and a melt by GET with pr.')
+      }
+      const outputRefs = form.getAll('p').map(namedRef)
+      const amounts = form.getAll('amount').map(value => /^[0-9]+$/.test(value) ? Number(value) : NaN)
       if (k1s.length === 0) return fail('Missing k1.')
-      if (k1s.length > config.maxK1s) return fail(`Too many k1s (max ${config.maxK1s}).`)
-      if (pr && (k1s.length > 1 || amountRaw !== null)) {
-        return fail('pr cannot be combined with multiple k1s or amount - merge or split first.')
+      if (k1s.length > config.maxK1s) return fail('too many k1')
+      if (outputRefs.length > config.maxK1s) return fail('too many p')
+      if (post && (
+        [...form.keys()].some(key => key !== 'k1' && key !== 'p' && key !== 'amount') ||
+        outputRefs.some(ref => !ref) || amounts.length !== outputRefs.length - 1 ||
+        amounts.some(amount => !Number.isSafeInteger(amount) || amount <= 0)
+      )) return fail('Invalid swap parameters.')
+      if (!post && (k1s.length !== 1 || form.getAll('pr').length !== 1 || [...form.keys()].some(key => key !== 'k1' && key !== 'pr'))) {
+        return fail('A melt requires one k1 and one pr.')
       }
-      // Hash parameters are checked before any note resolves, so an
-      // invalid or missing hash can never burn anything.
-      if (!pr) {
-        if (out1.conflict) return fail('p1 and h name different outputs')
-        if (out2.conflict) return fail('p2 and h2 name different outputs')
-        if (!o1) return fail('missing p1')
-        if (amountRaw !== null && !o2) return fail('missing p2')
-        if (o2 && o2.q === o1.q) return fail('p1 and p2 must differ.')
-      }
-      if (config.sunset && amountRaw !== null) {
-        return fail('This mint is sunsetting - splitting is disabled.')
-      }
-      // Every k1 is verified against its note first, spent or not, so a
-      // retry of a completed mutation can still be recognised below. One
-      // failure fails the whole request: nothing burns, nothing mints.
+      const outputQs = outputRefs.map(ref => ref!.q)
+      if (new Set(outputQs).size !== outputQs.length) return fail('Duplicate output.')
+      if (config.sunset && outputQs.length > 1) return fail('This mint is sunsetting - splitting is disabled.')
+
       const opened: Array<{q: string; note: NoteRow}> = []
       for (const k1 of k1s) {
         const result = await openNote(k1, spendDomains)
         if ('reason' in result) return fail(result.reason)
         opened.push(result)
       }
-      // A note named twice would count its value twice on the way into a
-      // merge or split. Compared by Q, since one note can be opened by more
-      // than one valid spend. Atomic refusal, same as an invalid k1.
       const spentQs = opened.map(input => input.q)
-      if (new Set(spentQs).size !== spentQs.length) return fail(INVALID_K1)
-
-      // ---- the retried mutation ----
-      //
-      // A rotate, split or merge is a GET, and transports retry GETs.
-      // Go's net/http retries one that failed on a reused idle
-      // connection; the JDK's HttpClient retries idempotent methods with
-      // no switch to turn it off. The retry is byte-identical and arrives
-      // after the inputs are burned, so the honest-looking answer -
-      // "already spent" - tells a wallet to drop the only copy of a
-      // secret this mint really did mint a note against.
-      //
-      // So a request that already minted its outputs is answered with the
-      // same reply. This branch burns nothing, mints nothing and moves no
-      // balance: it is a read. The signature is deterministic over the
-      // output and its amount, so it is recomputed rather than stored.
-      // Anything else naming a burned input is a double-spend attempt and
-      // still gets today's reason string, unchanged. The fingerprint is
-      // over the notes' Qs, never the k1 strings, so any valid spend of the
-      // same notes is the same request. A mutation completed before notes
-      // were keyed by Q was fingerprinted over the ids it was stored and
-      // named by, so that is tried as well.
-      const amountPart = amountRaw !== null ? {amountMsat: Number(amountRaw)} : {}
-      const fingerprint = pr !== null
-        ? null
-        : swapFingerprint({inputIds: spentQs, h: o1!.q, h2: o2?.q, ...amountPart})
-      const earlierFingerprint = pr !== null
-        ? null
-        : swapFingerprint({inputIds: opened.map(input => input.note.id), h: o1!.named, h2: o2?.named, ...amountPart})
-      const alreadyMinted =
-        fingerprint === null
-          ? null
-          : (store.swapByFingerprint(fingerprint) ??
-            (earlierFingerprint !== fingerprint ? store.swapByFingerprint(earlierFingerprint!) : null))
-      if (alreadyMinted) {
-        const recorded = (ref: NoteRef) => alreadyMinted.find(output => output.id === ref.q || output.id === ref.named)
-        const first = recorded(o1!)
-        const second = o2 ? recorded(o2) : undefined
-        if (first) {
-          return send({
-            status: 'OK',
-            ...certified(certDomain, 'c', o1!.q, first.amountMsat),
-            ...(second ? certified(certDomain, 'c2', o2!.q, second.amountMsat) : {})
-          })
+      if (new Set(spentQs).size !== spentQs.length) return fail('Duplicate input.')
+      const fingerprint = post ? noteSwapFingerprint(spentQs, outputQs, amounts) : null
+      const swapReply = (outputs: Array<{id: string; amountMsat: number}>, createdAt: number) => ({
+        status: 'OK',
+        c: outputs.map(output => certify(output.id, output.amountMsat, certDomain, createdAt))
+      })
+      const replay = fingerprint ? store.swapByFingerprint(fingerprint) : null
+      if (replay) return send(swapReply(replay.outputs, replay.createdAt))
+      // Older Moneyer releases stored swaps under a different fingerprint.
+      // Keep their receipts available when a wallet retries using POST.
+      if (post && outputQs.length <= 2) {
+        const legacyOutputs = outputQs.map((id, index) => store.legacyIdOf(id) ?? outputRefs[index]!.named)
+        const prior = store.swapByFingerprint(swapFingerprint({
+          inputIds: spentQs, h: outputQs[0]!, h2: outputQs[1], amountMsat: amounts[0]
+        })) ?? store.swapByFingerprint(swapFingerprint({
+          inputIds: opened.map(input => input.note.id),
+          h: legacyOutputs[0]!, h2: legacyOutputs[1], amountMsat: amounts[0]
+        }))
+        if (prior && prior.outputs.length === outputQs.length && prior.outputs.every(({id}, index) =>
+          id === outputQs[index] || id === legacyOutputs[index]
+        )) {
+          return send(swapReply(prior.outputs.map((output, index) => ({...output, id: outputQs[index]!})), prior.createdAt))
         }
       }
 
-      // Not a retry, so a burned input is a double spend, or a retry whose
-      // p1, p2 or amount differ: LUD-25 answers both "already in use".
+      const decodedMelt = pr ? tryDecodeBolt11(pr) : null
+      const replayMelt = () => {
+        const paymentHash = decodedMelt?.paymentHashHex
+        const melt = paymentHash ? store.meltByHash(paymentHash) : null
+        return melt && melt.noteId === opened[0]!.note.id && melt.pr === pr && melt.outcome !== 'restored'
+          ? meltReply(pr, melt.paymentHash)
+          : null
+      }
+      const savedMelt = replayMelt()
+      if (savedMelt) return send(savedMelt)
       for (const {note} of opened) {
         if (note.state === 'burned') return fail(IN_USE)
         if (note.state === 'pending') return fail('pending')
@@ -1317,15 +1279,17 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
 
       // melt
       if (pr) {
-        const decoded = tryDecodeBolt11(pr.trim())
+        const decoded = decodedMelt
         if (!decoded) return fail('Invalid invoice.')
-        // LUD-25: a melt's invoice is for exactly the notes' value, and any
-        // other amount is refused. An invoice that states no amount leaves
-        // the amount to the payer, and the note's value IS the amount, so the
-        // mint pays exactly that, to the msat, rather than refusing.
+        // LUD-25 lets a whole-sat wallet pay the floor. The melt still
+        // retires the whole note, and an amountless invoice pays its full value.
+        const minMsat = minimumMeltMsat(totalMsat)
         const payAmountMsat = decoded.amountMsats === null ? totalMsat : null
-        if (decoded.amountMsats !== null && decoded.amountMsats !== BigInt(totalMsat)) {
-          return fail(`Invoice must be for exactly ${totalMsat} msat.`)
+        if (decoded.amountMsats !== null &&
+          (decoded.amountMsats <= 0n || decoded.amountMsats < BigInt(minMsat) || decoded.amountMsats > BigInt(totalMsat))) {
+          return fail(minMsat === totalMsat
+            ? `Invoice must be for exactly ${totalMsat} msat.`
+            : `Invoice must be for a positive amount between ${minMsat} and ${totalMsat} msat.`)
         }
         const paymentHash = decoded.paymentHashHex
         // Paying an invoice this mint itself issued would route the funding
@@ -1338,10 +1302,16 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
         // never routed: the node would only be paying itself.
         if (store.holdByHash(paymentHash)) {
           try {
+            if (await backend.isInvoiceSettled(paymentHash)) {
+              store.settleHold(paymentHash)
+              return fail('That address fee is already paid.')
+            }
             const paid = store.payHoldWithNote(paymentHash, inputIds[0]!)
             log(paid.registered ? `address ${paid.name} registered: fee paid with a note` : `address fee for ${paid.name} paid with a note, but the name was taken: fee kept`)
-            return send({status: 'OK'})
+            return send(meltReply(pr, paymentHash))
           } catch (err) {
+            const saved = replayMelt()
+            if (saved) return send(saved)
             if (err instanceof NotePendingError) return fail('pending')
             if (err instanceof NoteUnavailableError) return fail(IN_USE)
             if (err instanceof HoldUnavailableError) return fail(`Cannot pay that address fee: ${err.message}.`)
@@ -1368,18 +1338,24 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
         // remaining race between this check and the send.
         try {
           if (await backend.isPaymentComplete(paymentHash)) {
+            const saved = replayMelt()
+            if (saved) return send(saved)
             return fail('Invoice already used by an earlier melt - use a fresh one.')
           }
         } catch (err) {
           if (err instanceof PaymentPendingError) {
+            const saved = replayMelt()
+            if (saved) return send(saved)
             return fail('Invoice already used by an earlier melt - use a fresh one.')
           }
           log(`melt pre-check failed: ${(err as Error).message}`)
           return fail('Temporarily unable to melt - try again shortly.')
         }
         try {
-          store.markPending(inputIds[0]!, paymentHash, pr.trim(), totalMsat)
+          store.markPending(inputIds[0]!, paymentHash, pr, totalMsat, true)
         } catch (err) {
+          const saved = replayMelt()
+          if (saved) return send(saved)
           if (err instanceof NotePendingError) return fail('pending')
           if (err instanceof NoteUnavailableError) return fail(INVALID_K1)
           if (err instanceof InvoiceUsedError) return fail('Invoice already used by an earlier melt - use a fresh one.')
@@ -1417,66 +1393,35 @@ export const createMoneyer = async (config: MoneyerConfig, deps: MoneyerDeps = {
         ])
         clearTimeout(windowTimer)
         if (outcome?.kind === 'restored') return fail(outcome.reason)
-        return send({
-          status: 'OK',
-          ...(config.verify ? {pr: pr.trim(), verify: `${origin}/verify/${paymentHash}`} : {})
-        })
+        return send(meltReply(pr, paymentHash))
       }
 
-      const baseFeeMsat = config.mintFee?.baseFeeMsat ?? 0
-
-      // split
-      if (amountRaw !== null) {
-        const amount = Number(amountRaw)
-        if (!Number.isSafeInteger(amount) || amount <= 0) return fail('Invalid amount.')
-        // Change must stay positive: an exact-total split is a rotate, and
-        // a zero note is a liability entry nobody can ever want.
-        if (amount >= totalMsat) return fail('Invalid amount.')
-        // LUD-25: the flat base fee comes out of CHANGE on every split -
-        // never out of the requested amount - so a holder cannot dodge
-        // per-melt costs by splitting into dust and melting each piece.
-        // The proportional part is never reapplied; it was withheld once,
-        // at mint time.
-        const changeBeforeFeeMsat = totalMsat - amount
-        if (changeBeforeFeeMsat < baseFeeMsat) return fail('insufficient value')
-        const changeMsat = changeBeforeFeeMsat - baseFeeMsat
-        if (changeMsat < 1) return fail('insufficient value')
-        try {
-          store.swap(
-            inputIds,
-            [
-              {id: o1!.q, amountMsat: amount},
-              {id: o2!.q, amountMsat: changeMsat}
-            ],
-            fingerprint ?? undefined
-          )
-        } catch (err) {
-          if (err instanceof NotePendingError) return fail('pending')
-          // LUD-25 names this one: an output already credited, outstanding
-          // or burned. A wallet deriving keys retries at the next index.
-          if (err instanceof OutputCollisionError) return fail(IN_USE)
-          return fail(INVALID_K1)
+      if (!Number.isSafeInteger(totalMsat)) return fail('Swap value out of range.')
+      const change = totalMsat - amounts.reduce((sum, amount) => sum + amount, 0)
+      if (change < 1000) return fail('insufficient value')
+      for (const id of outputQs) {
+        const state = await resolveNote(id)
+        if (state) {
+          const retry = store.swapByFingerprint(fingerprint!)
+          if (retry) return send(swapReply(retry.outputs, retry.createdAt))
+          return fail(state.state === 'pending' ? 'pending' : IN_USE)
         }
-        return send({
-          status: 'OK',
-          ...certified(certDomain, 'c', o1!.q, amount),
-          ...certified(certDomain, 'c2', o2!.q, changeMsat)
-        })
       }
-
-      // rotate (one k1) or merge (several) - the same swap either way.
-      // LUD-25: a merge of n notes refunds (n - 1) base fees, since this
-      // mint now faces one eventual melt instead of n. A rotate is a merge
-      // of one - the refund is exactly 0.
-      const mergedMsat = totalMsat + (inputIds.length - 1) * baseFeeMsat
+      const values = [...amounts, change]
+      const outputs = outputQs.map((id, i) => ({id, amountMsat: values[i]!}))
+      const createdAt = Date.now()
       try {
-        store.swap(inputIds, [{id: o1!.q, amountMsat: mergedMsat}], fingerprint ?? undefined)
+        store.swap(inputIds, outputs, fingerprint!, createdAt)
       } catch (err) {
+        // A concurrent identical request may have completed during a lookup.
+        const retry = store.swapByFingerprint(fingerprint!)
+        if (retry) return send(swapReply(retry.outputs, retry.createdAt))
         if (err instanceof NotePendingError) return fail('pending')
+        if (err instanceof NoteUnavailableError) return fail(IN_USE)
         if (err instanceof OutputCollisionError) return fail(IN_USE)
-        return fail(INVALID_K1)
+        throw err
       }
-      return send({status: 'OK', ...certified(certDomain, 'c', o1!.q, mergedMsat)})
+      return send(swapReply(outputs, createdAt))
     }
 
     return fail('Not found.', 404)

@@ -1,5 +1,5 @@
 import {KeyUsedError, NameTakenError, type NoteStore} from './store.ts'
-import {ALWAYS_RESERVED, NAME_RULE} from './names.ts'
+import {ALWAYS_RESERVED} from './names.ts'
 import {decodeShare, proofVerifies, shareOnFile} from './shares.ts'
 
 // LUD-26 registration at the Lightning Address itself:
@@ -22,7 +22,7 @@ export type AddressAnswer = {status: 'OK'; pr?: string} | {reason: string}
 const INVALID_SIG = 'Invalid ownership signature.'
 const UNKNOWN_USER = 'unknown user'
 
-export type FeeInvoice = {pr: string; paymentHash: string; expiresAt: number}
+export type FeeInvoice = {pr: string; paymentHash: string; expiresAt: number; preimageHex?: string}
 
 export type AddressContext = {
   store: NoteStore
@@ -39,7 +39,7 @@ export type AddressContext = {
 }
 
 const registrable = (name: string, reserved: string[]): boolean =>
-  NAME_RULE.test(name) && ![...ALWAYS_RESERVED, ...reserved.map(entry => entry.toLowerCase())].includes(name)
+  /^[a-z0-9_.-]+$/.test(name) && ![...ALWAYS_RESERVED, ...reserved.map(entry => entry.toLowerCase())].includes(name)
 
 const field = (form: URLSearchParams, name: string): string | null => {
   const value = form.get(name)
@@ -49,23 +49,30 @@ const field = (form: URLSearchParams, name: string): string | null => {
 export const registerAddress = async (ctx: AddressContext, username: string, form: URLSearchParams): Promise<AddressAnswer> => {
   if (ctx.feeMsat === undefined) return {reason: 'This mint is not registering names.'}
   const name = username.toLowerCase()
-  if (!registrable(name, ctx.reserved)) return {reason: 'Invalid or reserved username.'}
+  if (!registrable(username, ctx.reserved)) return {reason: 'Invalid or reserved username.'}
   // LUD-26 lets a SERVICE take an unsigned npub for NIP-05. This one does
   // not: an npub nobody signed for would let anyone tie a name here to
   // somebody else's Nostr identity. NIP-98 is how a key claims a name.
-  if (form.has('npub')) {
-    return {reason: 'npub is not taken unsigned here: attach one with POST /names, signed by that key (NIP-98).'}
-  }
   const share = decodeShare(field(form, 'cx1'))
   if (!share) return {reason: 'Invalid cx1.'}
   if (!proofVerifies({action: 'register', domains: ctx.domains, username: name, cx1: share.cx1, keys: share.proofKeys(), sig: field(form, 'sig')})) {
     return {reason: INVALID_SIG}
   }
   const nowMs = ctx.nowMs ?? Date.now()
+  const replay = (): AddressAnswer | null => {
+    if (ctx.store.zapName(name)?.cx1 === share.cx1) return {status: 'OK'}
+    const hold = ctx.store.heldAddress(name, nowMs)
+    return hold?.cx1 === share.cx1 ? {status: 'OK', pr: hold.pr} : null
+  }
+  const existing = replay()
+  if (existing) return existing
+  if (form.has('npub')) {
+    return {reason: 'npub is not taken unsigned here: attach one with POST /names, signed by that key (NIP-98).'}
+  }
   // Checked before an invoice exists, so a refused registration costs the
   // funding source nothing. The store checks both again, atomically.
-  if (ctx.store.nameTaken(name, nowMs)) return {reason: 'already registered'}
   if (ctx.store.keyAccepted(share.cx1)) return {reason: 'cx1 already used'}
+  if (ctx.store.nameTaken(name, nowMs)) return {reason: 'already registered'}
   try {
     if (ctx.feeMsat === 0) {
       ctx.store.registerShareName({name, cx1: share.cx1, nowMs})
@@ -86,12 +93,13 @@ export const registerAddress = async (ctx: AddressContext, username: string, for
       cx1: share.cx1,
       feeMsat: ctx.feeMsat,
       expiresAt: invoice.expiresAt,
+      ...(invoice.preimageHex ? {preimageHex: invoice.preimageHex} : {}),
       nowMs
     })
     ctx.log(`address ${name} held for its fee of ${ctx.feeMsat} msat`)
     return {status: 'OK', pr: invoice.pr}
   } catch (err) {
-    if (err instanceof NameTakenError || err instanceof KeyUsedError) return {reason: err.message}
+    if (err instanceof NameTakenError || err instanceof KeyUsedError) return replay() ?? {reason: err.message}
     throw err
   }
 }
@@ -104,14 +112,15 @@ export const updateAddress = (ctx: AddressContext, username: string, form: URLSe
   if (!onFile) return {reason: 'This name has no cx1 on file to move: set one with POST /names.'}
   const share = decodeShare(field(form, 'cx1'))
   if (!share) return {reason: 'Invalid cx1.'}
-  const proven =
-    proofVerifies({action: 'update', domains: ctx.domains, username: name, cx1: share.cx1, keys: onFile.proofKeys(), sig: field(form, 'sig')}) &&
-    proofVerifies({action: 'register', domains: ctx.domains, username: name, cx1: share.cx1, keys: share.proofKeys(), sig: field(form, 'newsig')})
-  if (!proven) return {reason: INVALID_SIG}
+  if (!proofVerifies({action: 'register', domains: ctx.domains, username: name, cx1: share.cx1, keys: share.proofKeys(), sig: field(form, 'newsig')})) {
+    return {reason: INVALID_SIG}
+  }
+  if (row.cx1 === share.cx1) return {status: 'OK'}
+  if (ctx.store.keyAccepted(share.cx1)) return {reason: 'cx1 already used'}
+  if (!proofVerifies({action: 'update', domains: ctx.domains, username: name, cx1: share.cx1, keys: onFile.proofKeys(), sig: field(form, 'sig')})) {
+    return {reason: INVALID_SIG}
+  }
   try {
-    // The same cx1 sent again is a key accepted before, so it is refused
-    // as LUD-26 says rather than answered as a no-op.
-    if (ctx.store.keyAccepted(share.cx1)) return {reason: 'cx1 already used'}
     ctx.store.setZapNameCx1(name, share.cx1)
   } catch (err) {
     if (err instanceof KeyUsedError) return {reason: err.message}

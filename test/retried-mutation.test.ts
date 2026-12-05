@@ -7,20 +7,12 @@ import {
   mergeNotesWithHash,
   rotateNoteWithHash,
   splitNoteWithHash,
-} from '@lnurlcash/kit'
+} from '@lnurlcash/kit-next'
 import {fakeBolt11} from '../src/backends/fake-bolt11.ts'
 import {freshK1, startMint, type TestMint, noteIdOf, certifiesNote} from './helpers.ts'
 
-// A rotate, split or merge is a GET, and transports retry GETs. Go's
-// net/http retries one that failed on a reused idle connection; the JDK's
-// HttpClient retries idempotent methods with no switch to stop it. The
-// retry is byte-identical and arrives after the inputs are burned.
-//
-// Answering it "already spent" is what destroys money: the wallet
-// believes the refusal, deletes the staged secret, and the mint keeps a
-// note nobody can ever spend. So a request that already minted its
-// outputs gets the same reply, and anything else naming a burned input
-// still gets today's refusal, unchanged.
+// A wallet repeats the same swap after a lost response. The recorded
+// response must preserve the original output certificates and balances.
 
 let active: TestMint | null = null
 const start: typeof startMint = async (...args) => {
@@ -79,8 +71,7 @@ describe('a retried mutation', () => {
     const retry = await splitNoteWithHash(callback, [note.k1], 5_000, hashK1(keep), hashK1(change))
     expect(retry.signature).toBe(first.signature)
     expect(retry.changeSignature).toBe(first.changeSignature)
-    // The base fee comes out of change once, not twice.
-    expect(mint.moneyer.store.liabilities().outstandingMsat).toBe(20_000)
+    expect(mint.moneyer.store.liabilities().outstandingMsat).toBe(21_000)
   })
 
   it('replays a merge, and a merge asking for a different total is refused', async () => {

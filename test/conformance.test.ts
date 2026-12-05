@@ -1,6 +1,6 @@
 import {afterEach, describe, expect, it} from 'vitest'
 import {createServer} from 'node:net'
-import {buildNoteUrl, hashK1} from '@lnurlcash/kit'
+import {buildNoteUrl, hashK1} from '@lnurlcash/kit-next'
 // The grader deliberately shares no code with any LNURLcash library - which
 // is exactly why passing it means something.
 import {createReport, gradeMint, gradeNote, gradeRegistration} from 'lnurlcash-conformance'
@@ -56,7 +56,7 @@ describe('lnurlcash-conformance', () => {
     const k1 = freshK1()
     mint.moneyer.store.creditNote(noteIdOf(k1), 21_000)
     const report = createReport()
-    await gradeNote(buildNoteUrl(`${mint.moneyer.url}/w`, k1, 21_000), report, {mintFee: fee})
+    await gradeNote(buildNoteUrl(`${mint.moneyer.url}/w`, k1, 21_000), report)
     expect(failures(report)).toEqual([])
   })
 

@@ -39,8 +39,7 @@ const onHome = () => document.querySelectorAll('.tile').length === 2
 
 beforeAll(async () => {
   mint = await startMint({
-    mintFee: {baseFeeMsat: 5000, feePpm: 1000},
-    roundFeeToSat: true
+    mintFee: {baseFeeMsat: 5000, feePpm: 1000}
   })
   ;(window as unknown as {__MINT__: unknown}).__MINT__ = {
     username: 'mint',
@@ -83,16 +82,12 @@ describe('the mint website', () => {
     const pr = document.querySelector<HTMLAnchorElement>('a.qr')!.href.replace(/^lightning:/i, '')
     // grossed up: the invoice asks for more than the note will hold
     expect(text()).toContain('Copy invoice')
-    // Production's fee policy rounds the 5.056 sat exact fee to 6 sat:
-    // the quote commits 50,000 msat while the exact formula predicts
-    // 50,944 msat. Keeping this state proves the browser accepted that
-    // bound quote instead of silently clearing it and requesting a second,
-    // legacy invoice.
+    // The wallet stores the exact credit reported on the quote.
     const pending = JSON.parse(sessionStorage.getItem('moneyer:pending-bound-mint:v1') ?? 'null') as {
       pr?: string
       amountMsat?: number
     } | null
-    expect(pending).toMatchObject({pr, amountMsat: 50_000})
+    expect(pending).toMatchObject({pr, amountMsat: 50_944})
     const paymentHash = bolt11PaymentHash(pr)!
     mint.backend.control.settleInvoice(paymentHash)
 

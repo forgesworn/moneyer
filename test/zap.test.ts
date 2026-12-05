@@ -1,9 +1,10 @@
+import {decodeBolt11} from 'farrier-kit/bolt11'
 import {afterEach, describe, expect, it} from 'vitest'
 import {finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event} from 'nostr-tools/pure'
 import {unwrapEvent} from 'nostr-tools/nip59'
 import {matchFilter, type Filter} from 'nostr-tools/filter'
 import {bytesToHex} from '@noble/hashes/utils.js'
-import {fetchNoteInfo, hashK1, rotateNote} from '@lnurlcash/kit'
+import {fetchNoteInfo, hashK1, rotateNote} from '@lnurlcash/kit-next'
 import {configFromEnv} from '../src/config.ts'
 import {INBOX_RELAYS_KIND, NOTE_KIND, type NostrTransport} from '../src/zap.ts'
 import {startMint, waitFor, type TestMint, noteIdOf} from './helpers.ts'
@@ -65,7 +66,7 @@ afterEach(async () => {
 const startZapMint = async (relay = fakeRelay(), overrides = {}) => {
   mint = await startMint(
     {
-      publicOrigin: 'http://mint.test',
+      publicOrigin: 'https://mint.test',
       mintFee: {baseFeeMsat: 1000, feePpm: 0},
       zap: {nostrKey: MINT_NOSTR_KEY, relays: ['wss://mint-relay.example'], names: {alice}},
       ...overrides
@@ -83,12 +84,12 @@ describe('a zap name', () => {
     expect(body.tag).toBe('payRequest')
     expect(body.allowsNostr).toBe(true)
     expect(body.nostrPubkey).toBe(getPublicKey(Buffer.from(MINT_NOSTR_KEY, 'hex')))
-    expect(body.callback).toBe('http://mint.test/z/cb/alice')
+    expect(body.callback).toBe('https://mint.test/z/cb/alice')
     expect(body).not.toHaveProperty('withdrawLink')
     expect(JSON.parse(body.metadata as string)).toContainEqual(['text/identifier', 'alice@mint.test'])
 
     const mintBody = (await (await fetch(`${mint.moneyer.url}/.well-known/lnurlp/mint`)).json()) as Record<string, unknown>
-    expect(mintBody.withdrawLink).toBe('http://mint.test/w')
+    expect(mintBody.lnurlcash).toMatchObject({withdrawLink: 'https://mint.test/w'})
     expect(mintBody).not.toHaveProperty('allowsNostr')
 
     // LNURL answers an unknown name in its JSON, not with a status code;
@@ -115,11 +116,11 @@ describe('a zap name', () => {
     expect(cb.pr).toBeTypeOf('string')
 
     // Nothing exists before settlement, and verify says so.
-    const paymentHash = cb.verify!.split('/').pop()!
+    const paymentHash = decodeBolt11(cb.pr!).paymentHashHex
     expect(mint.moneyer.store.noteById(paymentHash)).toBeNull()
     await mint.moneyer.reconcile()
     expect(relay.published).toHaveLength(0)
-    const verifyUrl = cb.verify!.replace('http://mint.test', mint.moneyer.url)
+    const verifyUrl = cb.verify!.replace('https://mint.test', mint.moneyer.url)
     expect(await (await fetch(verifyUrl)).json()).toMatchObject({status: 'OK', settled: false, preimage: null, pr: cb.pr})
 
     mint.backend.control.settleInvoice(paymentHash)
@@ -150,7 +151,7 @@ describe('a zap name', () => {
     expect(rumor.tags).toContainEqual(['description', zr])
     expect((JSON.parse(zr) as {content: string}).content).toBe('great post')
     const url = new URL(rumor.content)
-    expect(url.origin + url.pathname).toBe('http://mint.test/w')
+    expect(url.origin + url.pathname).toBe('https://mint.test/w')
     const k1 = url.searchParams.get('k1')!
     expect(k1).toMatch(/^[0-9a-f]{64}$/)
     expect(url.searchParams.get('amount')).toBe('20000')
@@ -164,10 +165,10 @@ describe('a zap name', () => {
     expect(note).toMatchObject({amountMsat: 20_000, state: 'outstanding'})
 
     // alice's wallet rotates it onto her own secret, as any note.
-    const liveUrl = rumor.content.replace('http://mint.test', mint.moneyer.url)
+    const liveUrl = rumor.content.replace('https://mint.test', mint.moneyer.url)
     const info = await fetchNoteInfo(liveUrl)
     expect(info.maxWithdrawable).toBe(20_000)
-    const rotated = await rotateNote(info.callback.replace('http://mint.test', mint.moneyer.url), k1)
+    const rotated = await rotateNote(info.callback.replace('https://mint.test', mint.moneyer.url), k1)
     expect(mint.moneyer.store.noteById(noteIdOf(k1))!.state).toBe('burned')
     expect(mint.moneyer.store.noteById(noteIdOf(rotated.k1))).toMatchObject({amountMsat: 20_000, state: 'outstanding'})
 
@@ -207,8 +208,8 @@ describe('a zap name', () => {
       }
     }
     const {mint} = await startZapMint({transport: flaky, stored: relay.stored, published: relay.published})
-    const cb = (await (await fetch(`${mint.moneyer.url}/z/cb/alice?amount=5000`)).json()) as {verify: string}
-    const paymentHash = cb.verify.split('/').pop()!
+    const cb = (await (await fetch(`${mint.moneyer.url}/z/cb/alice?amount=5000`)).json()) as {pr: string; verify: string}
+    const paymentHash = decodeBolt11(cb.pr).paymentHashHex
     mint.backend.control.settleInvoice(paymentHash)
     await waitFor(() => mint.moneyer.store.zapInvoiceByHash(paymentHash)!.settled)
     await mint.moneyer.reconcile()
@@ -242,7 +243,7 @@ describe('a zap name', () => {
     }
     mint = await startMint(
       {
-        publicOrigin: 'http://mint.test',
+        publicOrigin: 'https://mint.test',
         zap: {nostrKey: MINT_NOSTR_KEY, relays: ['wss://mint-relay.example'], names: {alice}}
       },
       {nostr: inboxDown, zapPollMs: 100_000}
@@ -250,8 +251,8 @@ describe('a zap name', () => {
     relay.stored.push(
       finalizeEvent({kind: INBOX_RELAYS_KIND, created_at: 1, content: '', tags: [['relay', 'wss://alice-inbox.example']]}, aliceSk)
     )
-    const cb = (await (await fetch(`${mint.moneyer.url}/z/cb/alice?amount=5000`)).json()) as {verify: string}
-    const paymentHash = cb.verify.split('/').pop()!
+    const cb = (await (await fetch(`${mint.moneyer.url}/z/cb/alice?amount=5000`)).json()) as {pr: string; verify: string}
+    const paymentHash = decodeBolt11(cb.pr).paymentHashHex
     mint.backend.control.settleInvoice(paymentHash)
     await mint.moneyer.reconcile()
     // Minted and announced to the mint's relay, but not given up on: the
@@ -324,7 +325,7 @@ describe('the zap-invoice expiry sweep', () => {
   const quoteZap = async () => {
     mint = await startMint(
       {
-        publicOrigin: 'http://mint.test',
+        publicOrigin: 'https://mint.test',
         mintFee: {baseFeeMsat: 1000, feePpm: 0},
         zap: {nostrKey: MINT_NOSTR_KEY, relays: ['wss://mint-relay.example'], names: {alice}}
       },
@@ -332,8 +333,8 @@ describe('the zap-invoice expiry sweep', () => {
     )
     const cb = (await (
       await fetch(`${mint.moneyer.url}/z/cb/alice?amount=21000&nostr=${encodeURIComponent(zapRequest(21_000))}`)
-    ).json()) as {verify: string}
-    return {mint, paymentHash: cb.verify.split('/').pop()!}
+    ).json()) as {pr: string; verify: string}
+    return {mint, paymentHash: decodeBolt11(cb.pr).paymentHashHex}
   }
 
   it('deletes an expired zap invoice the funding source confirms unpaid', async () => {

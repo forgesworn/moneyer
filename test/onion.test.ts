@@ -80,7 +80,7 @@ describe('a mint reached over Tor', () => {
     // door the caller came in by
     const payOverTor = await asHost(mint, '/.well-known/lnurlp/mint', new URL(ONION).host)
     expect(payOverTor.callback).toBe(`${ONION}/p/cb`)
-    expect(payOverTor.withdrawLink).toBe(`${ONION}/w`)
+    expect(payOverTor.lnurlcash).toMatchObject({withdrawLink: `${ONION}/w`})
     expect(payOverTor.metadata).toContain(`mint@${new URL(ONION).host}`)
   })
 

@@ -151,10 +151,11 @@ export const registerName = async (args: {
       username: raw,
       cx1: share,
       keys: decodeShare(share)?.proofKeys() ?? [],
-      sig: args.body.sig
+      sig: args.body.sig,
+      legacy: true
     })
   const unregisterProven = (onFile: string): boolean =>
-    proofVerifies({action: 'unregister', domains: args.domains, username: raw, keys: shareOnFile(onFile)?.proofKeys() ?? [], sig: args.body.sig})
+    proofVerifies({action: 'unregister', domains: args.domains, username: raw, keys: shareOnFile(onFile)?.proofKeys() ?? [], sig: args.body.sig, legacy: true})
   const unproven = refuse(
     'Setting a cx1 needs "sig": the share\'s own key signing sha256("LNURLcash:register:<domain>:<name>:<cx1>"); clearing one, the key on file signing sha256("LNURLcash:unregister:<domain>:<name>").',
     403

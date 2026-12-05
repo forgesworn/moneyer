@@ -40,14 +40,18 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) cleanup()
 })
 
-type Body = Record<string, unknown>
+type Body = Record<string, unknown> & {c?: string[]; lnurlcash?: {c?: string; mintPubkey?: string}}
 const call = async (mint: TestMint, path: string, params: Array<[string, string]>): Promise<Body> => {
   const url = new URL(`${mint.moneyer.url}${path}`)
   for (const [name, value] of params) url.searchParams.append(name, value)
   return (await (await fetch(url)).json()) as Body
 }
 const info = (mint: TestMint, params: Array<[string, string]>) => call(mint, '/w', params)
-const callback = (mint: TestMint, params: Array<[string, string]>) => call(mint, '/w/cb', params)
+const callback = async (mint: TestMint, params: Array<[string, string]>): Promise<Body> => {
+  if (params.some(([key]) => key === 'pr')) return call(mint, '/w/cb', params)
+  const response = await fetch(`${mint.moneyer.url}/w/cb`, {method: 'POST', body: new URLSearchParams(params)})
+  return await response.json() as Body
+}
 const stateOf = (mint: TestMint, q: string) => mint.moneyer.store.noteByQ(q)?.state
 
 const ZERO_AUX = new Uint8Array(32)
@@ -100,7 +104,7 @@ describe('a key-path spend', () => {
     const key = keyNote(new URL(mint.moneyer.url).hostname)
     mint.moneyer.store.creditNote(key.q, 21_000)
     expect((await info(mint, [['k1', key.ck1]])).maxWithdrawable).toBe(21_000)
-    expect((await callback(mint, [['k1', key.ck1], ['p1', hashK1(freshK1())]])).status).toBe('OK')
+    expect((await callback(mint, [['k1', key.ck1], ['p', hashK1(freshK1())]])).status).toBe('OK')
     expect(stateOf(mint, key.q)).toBe('burned')
   })
 
@@ -108,8 +112,8 @@ describe('a key-path spend', () => {
     const mint = await start()
     const key = keyNote('elsewhere.example')
     mint.moneyer.store.creditNote(key.q, 21_000)
-    expect((await info(mint, [['k1', key.ck1]])).reason).toBe('Unknown note.')
-    expect((await callback(mint, [['k1', key.ck1], ['p1', hashK1(freshK1())]])).reason).toBe('Invalid or already spent k1.')
+    expect((await info(mint, [['k1', key.ck1]])).reason).toBe('Invalid or already spent k1.')
+    expect((await callback(mint, [['k1', key.ck1], ['p', hashK1(freshK1())]])).reason).toBe('Invalid or already spent k1.')
     expect(stateOf(mint, key.q)).toBe('outstanding')
   })
 
@@ -119,12 +123,12 @@ describe('a key-path spend', () => {
     for (const domain of ['mint.example', new URL(onion).hostname]) {
       const key = keyNote(domain)
       mint.moneyer.store.creditNote(key.q, 5_000)
-      expect((await callback(mint, [['k1', key.ck1], ['p1', hashK1(freshK1())]])).status).toBe('OK')
+      expect((await callback(mint, [['k1', key.ck1], ['p', hashK1(freshK1())]])).status).toBe('OK')
     }
     // The host a request happened to arrive on is not one of them.
     const stray = keyNote(new URL(mint.moneyer.url).hostname)
     mint.moneyer.store.creditNote(stray.q, 5_000)
-    expect((await callback(mint, [['k1', stray.ck1], ['p1', hashK1(freshK1())]])).status).toBe('ERROR')
+    expect((await callback(mint, [['k1', stray.ck1], ['p', hashK1(freshK1())]])).status).toBe('ERROR')
   })
 
   it('is refused by the informational GET when its signature does not verify', async () => {
@@ -132,7 +136,7 @@ describe('a key-path spend', () => {
     const key = keyNote(new URL(mint.moneyer.url).hostname)
     mint.moneyer.store.creditNote(key.q, 21_000)
     const forged = encodeCk1(hexToBytes(key.q), new Uint8Array(64).fill(7))
-    expect((await info(mint, [['k1', forged]])).reason).toBe('Unknown note.')
+    expect((await info(mint, [['k1', forged]])).reason).toBe('Invalid or already spent k1.')
   })
 })
 
@@ -147,10 +151,10 @@ describe('a bearer note', () => {
     expect(byCw1.k1).toBe(cw1)
 
     const next = freshK1()
-    const first = await callback(mint, [['k1', cw1], ['p1', hashK1(next)]])
+    const first = await callback(mint, [['k1', cw1], ['p', hashK1(next)]])
     expect(first.status).toBe('OK')
     // A retry spelled with the preimage is the same request: matched on Q.
-    const retry = await callback(mint, [['k1', k1], ['p1', hashK1(next)]])
+    const retry = await callback(mint, [['k1', k1], ['p', hashK1(next)]])
     expect(retry).toEqual(first)
   })
 
@@ -159,11 +163,11 @@ describe('a bearer note', () => {
     const k1 = creditBearer(mint, 21_000)
     const pubkey = mint.moneyer.signer.pubkey
     const byH = await info(mint, [['p', hashK1(k1)]])
-    expect(certifiesNote(k1, 21_000, byH.c as string, pubkey)).toBe(true)
-    expect((byH.c as string).startsWith('cs')).toBe(true)
+    expect(certifiesNote(k1, 21_000, byH.lnurlcash?.c as string, pubkey)).toBe(true)
+    expect((byH.lnurlcash?.c as string).startsWith('cs')).toBe(true)
     const next = freshK1()
-    const rotated = await callback(mint, [['k1', k1], ['p1', hashK1(next)]])
-    expect(certifiesNote(next, 21_000, rotated.c as string, pubkey)).toBe(true)
+    const rotated = await callback(mint, [['k1', k1], ['p', hashK1(next)]])
+    expect(certifiesNote(next, 21_000, rotated.c![0]!, pubkey)).toBe(true)
     // Over Q, and so NOT over h the way certificates used to be made.
     expect(mint.moneyer.signer.sign(hashK1(next), TEST_DOMAIN, 21_000)).not.toBe(mint.moneyer.signer.sign(noteIdOf(next), TEST_DOMAIN, 21_000))
   })
@@ -171,10 +175,10 @@ describe('a bearer note', () => {
   it('cannot be credited again once burned: "already in use"', async () => {
     const mint = await start()
     const spent = creditBearer(mint, 10_000)
-    expect((await callback(mint, [['k1', spent], ['p1', hashK1(freshK1())]])).status).toBe('OK')
+    expect((await callback(mint, [['k1', spent], ['p', hashK1(freshK1())]])).status).toBe('OK')
     const other = creditBearer(mint, 10_000)
     for (const named of [hashK1(spent), encodeCp1(hexToBytes(noteIdOf(spent)))]) {
-      expect(await callback(mint, [['k1', other], ['p1', named]])).toEqual({status: 'ERROR', reason: 'already in use'})
+      expect(await callback(mint, [['k1', other], ['p', named]])).toEqual({status: 'ERROR', reason: 'already in use'})
     }
     expect(stateOf(mint, noteIdOf(other))).toBe('outstanding')
   })
@@ -185,8 +189,8 @@ describe('a script-path spend', () => {
     const mint = await start()
     const note = twoLeafNote(new Uint8Array([0x51]), 0xc2)
     mint.moneyer.store.creditNote(note.q, 10_000)
-    expect((await callback(mint, [['k1', note.viaOther()], ['p1', hashK1(freshK1())]])).reason).toBe('unknown tapleaf version')
-    expect((await callback(mint, [['k1', note.viaHashlock()], ['p1', hashK1(freshK1())]])).status).toBe('OK')
+    expect((await callback(mint, [['k1', note.viaOther()], ['p', hashK1(freshK1())]])).reason).toBe('unknown tapleaf version')
+    expect((await callback(mint, [['k1', note.viaHashlock()], ['p', hashK1(freshK1())]])).status).toBe('OK')
   })
 
   it('is refused for a leaf using an OP_SUCCESS opcode', async () => {
@@ -194,7 +198,7 @@ describe('a script-path spend', () => {
     const note = twoLeafNote(new Uint8Array([0x50]))
     mint.moneyer.store.creditNote(note.q, 10_000)
     expect((await info(mint, [['k1', note.viaOther()]])).reason).toMatch(/OP_SUCCESS/)
-    expect((await callback(mint, [['k1', note.viaOther()], ['p1', hashK1(freshK1())]])).reason).toMatch(/OP_SUCCESS/)
+    expect((await callback(mint, [['k1', note.viaOther()], ['p', hashK1(freshK1())]])).reason).toMatch(/OP_SUCCESS/)
     expect(stateOf(mint, note.q)).toBe('outstanding')
   })
 
@@ -203,14 +207,14 @@ describe('a script-path spend', () => {
     const note = twoLeafNote(new Uint8Array([0x51]))
     mint.moneyer.store.creditNote(note.q, 10_000)
     const refuse = async (claim: {locktime?: number; sequence?: number}, reason: RegExp) =>
-      expect((await callback(mint, [['k1', note.viaHashlock(claim)], ['p1', hashK1(freshK1())]])).reason).toMatch(reason)
+      expect((await callback(mint, [['k1', note.viaHashlock(claim)], ['p', hashK1(freshK1())]])).reason).toMatch(reason)
     await refuse({locktime: 800_000}, /block-height/)
     await refuse({locktime: Math.floor(Date.now() / 1000) + 3600}, /in the future/)
     await refuse({sequence: 10}, /block-count/)
     // One 512-second unit, counted from when this mint credited the note.
     await refuse({sequence: (1 << 22) | 1}, /not yet satisfied/)
     const pastLock = {locktime: Math.floor(Date.now() / 1000) - 60}
-    expect((await callback(mint, [['k1', note.viaHashlock(pastLock)], ['p1', hashK1(freshK1())]])).status).toBe('OK')
+    expect((await callback(mint, [['k1', note.viaHashlock(pastLock)], ['p', hashK1(freshK1())]])).status).toBe('OK')
   })
 
   describe('with a leaf this mint cannot judge itself', () => {
@@ -222,7 +226,7 @@ describe('a script-path spend', () => {
     it('is refused, with the reason, and the note stays outstanding', async () => {
       const mint = await start({publicOrigin: `https://${multisig.domain}`})
       mint.moneyer.store.creditNote(multisig.output_key, 10_000)
-      expect((await callback(mint, [['k1', multisig.spend], ['p1', hashK1(freshK1())]])).reason).toBe(
+      expect((await callback(mint, [['k1', multisig.spend], ['p', hashK1(freshK1())]])).reason).toBe(
         'this mint cannot verify that script yet'
       )
       expect(stateOf(mint, multisig.output_key)).toBe('outstanding')
@@ -240,7 +244,7 @@ describe('a script-path spend', () => {
         }
       )
       mint.moneyer.store.creditNote(multisig.output_key, 10_000)
-      expect((await callback(mint, [['k1', multisig.spend], ['p1', hashK1(freshK1())]])).status).toBe('OK')
+      expect((await callback(mint, [['k1', multisig.spend], ['p', hashK1(freshK1())]])).status).toBe('OK')
       expect(asked).toEqual([multisig.domain])
     })
   })
@@ -275,7 +279,7 @@ describe('a database from before notes were keyed by Q', () => {
     }
     // Certified over its Q like any other note.
     const byP = await info(mint, [['p', hashK1(k1)]])
-    expect(certifiesNote(k1, 21_000, byP.c as string, mint.moneyer.signer.pubkey)).toBe(true)
+    expect(certifiesNote(k1, 21_000, byP.lnurlcash?.c as string, mint.moneyer.signer.pubkey)).toBe(true)
   })
 
   it('spends it once, and never credits its Q or its h anew', async () => {
@@ -289,11 +293,11 @@ describe('a database from before notes were keyed by Q', () => {
     })
     // Naming the old note as an output, in either spelling, is a collision.
     for (const named of [hashK1(k1), encodeCp1(hexToBytes(noteIdOf(k1)))]) {
-      expect((await callback(mint, [['k1', other], ['p1', named]])).reason).toBe('already in use')
+      expect((await callback(mint, [['k1', other], ['p', named]])).reason).toBe('already in use')
     }
-    expect((await callback(mint, [['k1', k1], ['p1', hashK1(freshK1())]])).status).toBe('OK')
-    expect((await info(mint, [['k1', k1]])).reason).toBe('already in use')
-    expect((await callback(mint, [['k1', fullCw1(k1)], ['p1', hashK1(freshK1())]])).reason).toBe('already in use')
+    expect((await callback(mint, [['k1', k1], ['p', hashK1(freshK1())]])).status).toBe('OK')
+    expect((await info(mint, [['k1', k1]])).maxWithdrawable).toBe(0)
+    expect((await callback(mint, [['k1', fullCw1(k1)], ['p', hashK1(freshK1())]])).reason).toBe('already in use')
   })
 
   it('still answers a rotate completed before the upgrade as a replay', async () => {
@@ -310,9 +314,9 @@ describe('a database from before notes were keyed by Q', () => {
         )
       })
     })
-    const retry = await callback(mint, [['k1', input], ['p1', hashK1(output)]])
+    const retry = await callback(mint, [['k1', input], ['p', hashK1(output)]])
     expect(retry.status).toBe('OK')
-    expect(certifiesNote(output, 21_000, retry.c as string, mint.moneyer.signer.pubkey)).toBe(true)
+    expect(certifiesNote(output, 21_000, retry.c![0]!, mint.moneyer.signer.pubkey)).toBe(true)
   })
 
   it('keeps an old quote payable: its note lands at the h it was bound to, found by Q', async () => {
@@ -339,26 +343,26 @@ describe('a database from before notes were keyed by Q', () => {
 })
 
 describe('certificates', () => {
-  it('are named c and c2, with no sig or sig2 alongside', async () => {
+  it('appear in the nested lookup and in output order on swaps', async () => {
     const mint = await start()
     const k1 = creditBearer(mint, 50_000)
     const looked = await info(mint, [['k1', k1]])
-    expect(looked.c).toBeTypeOf('string')
+    expect(looked.lnurlcash?.c).toBeTypeOf('string')
     expect(looked).not.toHaveProperty('sig')
-    expect(certifiesNote(k1, 50_000, looked.c as string, mint.moneyer.signer.pubkey)).toBe(true)
+    expect(certifiesNote(k1, 50_000, looked.lnurlcash?.c as string, mint.moneyer.signer.pubkey)).toBe(true)
 
     const [to, change] = [freshK1(), freshK1()]
     const split = await callback(mint, [
       ['k1', k1],
       ['amount', '20000'],
-      ['p1', hashK1(to)],
-      ['p2', hashK1(change)]
+      ['p', hashK1(to)],
+      ['p', hashK1(change)]
     ])
     expect(split.status).toBe('OK')
     expect(split).not.toHaveProperty('sig')
     expect(split).not.toHaveProperty('sig2')
-    expect(certifiesNote(to, 20_000, split.c as string, mint.moneyer.signer.pubkey)).toBe(true)
-    expect(certifiesNote(change, 30_000, split.c2 as string, mint.moneyer.signer.pubkey)).toBe(true)
+    expect(certifiesNote(to, 20_000, split.c![0]!, mint.moneyer.signer.pubkey)).toBe(true)
+    expect(certifiesNote(change, 30_000, split.c![1]!, mint.moneyer.signer.pubkey)).toBe(true)
   })
 })
 

@@ -1,5 +1,6 @@
 import {describe, expect, it} from 'vitest'
 import {encodeCs1WithAmount, hashK1, verifyNoteSignature, verifyNoteSignatureForKey} from '@lnurlcash/kit'
+import {noteSignatureDigestForKey} from '@lnurlcash/kit-next'
 import {sha256} from '@noble/hashes/sha2.js'
 import {bytesToHex, hexToBytes, utf8ToBytes} from '@noble/hashes/utils.js'
 import specVectors from 'lnurlcash-conformance/vectors/spec-vectors.json' with {type: 'json'}
@@ -34,11 +35,8 @@ describe('note signing', () => {
     const vectorSigner = createNoteSigner(vectors.service_sk)
     expect(vectorSigner.pubkey).toBe(vectors.mintPubkey)
     for (const vector of vectors.cases) {
-      expect(bytesToHex(noteIdSignatureDigest(vectors.Q, vectors.domain, vector.amount_msat))).toBe(
-        bytesToHex(sha256(sha256(utf8ToBytes(`Lightning Signed Message:${vector.message}`))))
-      )
-      expect(vectorSigner.sign(vectors.Q, vectors.domain, vector.amount_msat)).toBe(vector.signature)
-      expect(encodeCs1WithAmount(vector.amount_msat, hexToBytes(vector.signature))).toBe(vector.cs1)
+      expect(bytesToHex(noteSignatureDigestForKey(vectors.Q, vectors.domain, vector.amount_msat, vector.t))).toBe(vector.digest)
+      expect(vectorSigner.certify(vectors.Q, vectors.domain, vector.amount_msat, vector.t)).toBe(vector.cs1)
     }
   })
 

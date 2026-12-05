@@ -48,31 +48,10 @@ export type MoneyerConfig = {
   // Below this net amount a fresh mint is refused as dust. Mutation outputs
   // are exempt, matching the reference mint.
   minMintMsat: number
-  // Advertised in the payRequest metadata and withheld on minting. Null
+  // Advertised in the LNURLcash fee object and withheld on minting. Null
   // means fee-free.
   mintFee: MintFee | null
-  // Ceiling the mint fee to a whole sat, as dni's lnurl-mint does on
-  // purpose so it is "never short a sat". LUD-25 says nothing either way
-  // and @lnurlcash/kit's mintFeeBand accepts both, so this is a posture
-  // choice rather than a compliance one.
-  //
-  // ON by default, because the alternative deals in fractions of a sat
-  // that nothing downstream can spend. An msat-exact fee makes notes like
-  // 94.9 sat, and most Lightning wallets can only invoice whole sats, so
-  // such a note cannot be withdrawn by them at all - the mint covers that
-  // by accepting a melt for the whole-sat floor and keeping the remainder
-  // as dust, which is a wart it should not need. Rounding at mint time
-  // means every note this mint issues for a whole-sat payment is worth a
-  // whole number of sats, and matches the reference implementation.
-  //
-  // `MONEYER_ROUND_FEE_TO_SAT=false` restores the msat-exact fee. An
-  // operator upgrading into this default withholds slightly more than
-  // before, so it is called out loudly in the changelog rather than
-  // changed quietly.
-  //
-  // Absent means ON, for a config object built by hand as much as for one
-  // read from the environment: only an explicit `false` opts out. The
-  // library and the binary have to be the same mint.
+  /** @deprecated Retained for existing configurations. Fees are millisatoshi-exact. */
   roundFeeToSat?: boolean
   // Persistent 32-byte hex note-signing key. createMoneyer refuses to start
   // without one: LUD-25 requires every SERVICE to issue verifiable notes.
