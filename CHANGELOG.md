@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.24.0 - 2026-12-05
 
 Adopt LUD-25 and LUD-26 as exercised by `lnurlcash-conformance` 0.19.0.
 Swaps use POST and conserve value. Mint quotes give the exact note credit,
